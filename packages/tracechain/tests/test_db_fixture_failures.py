@@ -188,7 +188,16 @@ def test_unmarked_database_test_is_a_collection_error(
 
     result = inner.runpytest_subprocess()
 
-    result.assert_outcomes(errors=1)
+    # Exact outcome: one collection error stops the run before any test runs.
+    result.assert_outcomes(
+        errors=1,
+        passed=0,
+        skipped=0,
+        failed=0,
+        xpassed=0,
+        xfailed=0,
+        deselected=0,
+    )
     assert result.ret == pytest.ExitCode.INTERRUPTED
     result.stdout.fnmatch_lines(
         ["*ERROR collecting test_inner.py*", "*test_unmarked* without the 'db' marker*"]
@@ -231,7 +240,17 @@ def test_unmarked_runtime_request_fails(inner: pytest.Pytester) -> None:
 
     result = inner.runpytest_subprocess()
 
-    result.assert_outcomes(failed=1)
+    # Exact outcome: the request fails the test body, it is neither an error nor a skip.
+    result.assert_outcomes(
+        failed=1,
+        passed=0,
+        skipped=0,
+        errors=0,
+        xpassed=0,
+        xfailed=0,
+        deselected=0,
+    )
+    assert result.ret == pytest.ExitCode.TESTS_FAILED
     result.stdout.fnmatch_lines(
         ["*test_unmarked needs the database without the 'db' marker*"]
     )
