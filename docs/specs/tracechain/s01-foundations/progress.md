@@ -5,7 +5,7 @@ Task start (UTC): 2026-12-23T21:14:05Z.
 
 | Subtask | Level | Status | Commit |
 | --- | --- | --- | --- |
-| ST1 - Workspace, package, tool settings, README | Simple | To do | - |
+| ST1 - Workspace, package, tool settings, README | Simple | Done | - |
 | ST2 - docker compose PostgreSQL and .env.example | Simple | To do | - |
 | ST3 - Test database fixture and its failure modes | Critical | To do | - |
 | ST4 - Licence check | Standard | To do | - |
