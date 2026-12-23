@@ -148,7 +148,7 @@ On 2026-12-24 Victor applied the CLAUDE.md level rule to s01: a bug in the workf
 
 - `on: pull_request: branches: [develop]` and `push: branches: [develop]`; never `pull_request_target`. Top-level `permissions: contents: read`; no job asks for more. `timeout-minutes` on every job (10, slow jobs 30).
 - Every job: `actions/checkout` (pinned, `persist-credentials: false`), `astral-sh/setup-uv` (pinned, `version: "0.13.17"`, cache disabled), `uv sync --locked`. Python comes from `.python-version` through uv.
-- Separate jobs, so one failure does not hide another: `lint` (`uv run ruff check .`), `format` (`uv run ruff format --check .`), `typecheck` (`uv run mypy --strict -p jalonia.tracechain`, then `uv run mypy --strict scripts` in a step with `if: ${{ !cancelled() }}`), `tests-linux` (`uv run pytest -m "not slow"`, PostgreSQL service), `tests-macos` (`uv run pytest -m "not slow and not db"`), `slow-linux` (`uv run pytest -m slow`, PostgreSQL service), `slow-macos` (`uv run pytest -m "slow and not db"`), `audit`, `licences` (Linux and macOS: platform markers change the installed set), `compose-config`.
+- Separate jobs, so one failure does not hide another: `lint` (`uv run ruff check .`), `format` (`uv run ruff format --check .`), `typecheck` (`uv run mypy --strict -p jalonia.tracechain`, then `uv run mypy --strict scripts` in a step with `if: ${{ !cancelled() }}`), `tests-linux` (`uv run pytest -m "not slow"`, PostgreSQL service), `slow-linux` (`uv run pytest -m slow`, PostgreSQL service), `audit`, `licences` (Linux), `compose-config`, and one `macos` job (Victor, 2026-12-24: a single macOS runner) whose steps run `uv sync --locked --all-groups`, then `uv run pytest -m "not slow and not db"`, `uv run pytest -m "slow and not db"` and `uv run python scripts/check_licences.py`, each check step with `if: ${{ !cancelled() }}` (platform markers change the installed set, so the licence check runs on both platforms). Every job other than `macos` runs on the literal `ubuntu-26.04`, and `tests/test_pins.py` checks the exact shape of the `macos` job.
 - PostgreSQL service: same image reference as compose, `pg_isready` health options, `POSTGRES_PASSWORD: ci-throwaway-password` with the comment "Literal throwaway value: protects only an ephemeral database reachable from this job. Sole exception to rule 7 (S01-Q5)." `TRACECHAIN_TEST_DSN` built from it. Known: GitHub prints step `env` in the log header; this is the accepted exception, not an error message or a test report.
 - `audit`: `uv export --locked --all-groups --no-emit-workspace --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"`, then pip-audit installed from `.github/requirements/pip-audit.txt` with `uv pip install --require-hashes --no-deps --only-binary :all:` in a throwaway venv, run with `--strict --disable-pip --require-hashes` over the project requirements and over its own requirements file. A known vulnerability, a dependency that cannot be audited, or a wrong or missing hash, fails. Update: change the version in `pip-audit.in`, regenerate with the command in the header of `pip-audit.txt`, review the diff, commit both files.
 - `licences`: `uv sync --locked --all-groups`, then `uv run python scripts/check_licences.py`.
@@ -167,7 +167,7 @@ ST1 first. Then ST2, ST3, ST4 (independent). ST5 last (it runs all of them). Aft
 
 Branch `feature/tracechain-s01-ci-proof` from the s01 branch, pushed, draft PR to `develop`. Two commits, so the stale lock does not mask the other errors:
 
-1. A ruff lint error, a format error, a mypy error in `jalonia.tracechain` and a failing fast test, lock valid. Expected: `lint`, `format`, `typecheck`, `tests-linux`, `tests-macos` each fail in their own job; the other jobs stay green.
+1. A ruff lint error, a format error, a mypy error in `jalonia.tracechain` and a failing fast test, lock valid. Expected: `lint`, `format`, `typecheck`, `tests-linux` each fail in their own job, and the first `macos` step fails while the other `macos` steps still run; the other jobs stay green.
 2. Errors reverted, `uv.lock` left out of date with `pyproject.toml`. Expected: every job fails at `uv sync --locked` (proves "a lock out of date fails").
 
 Run links go into the s01 PR; then the draft PR is closed without merge and the branch deleted.
@@ -177,7 +177,7 @@ Run links go into the s01 PR; then the draft PR is closed without merge and the 
 | Test case | Subtask | Test |
 | --- | --- | --- |
 | TC-22 | ST4, ST5 | `tests/test_check_licences.py`; CI job `licences` over the real environment |
-| S01-1 | ST1, ST5 | `packages/tracechain/tests/test_import.py` and `test_slow_smoke.py`, green in `tests-linux`, `tests-macos`, `slow-linux`, `slow-macos` |
+| S01-1 | ST1, ST5 | `packages/tracechain/tests/test_import.py` and `test_slow_smoke.py`, green in `tests-linux`, `slow-linux` and the `macos` job |
 | S01-2 | Orchestration | Failed runs of the throwaway branch, linked in the PR |
 | S01-3 | ST3 | `test_db_connect.py` (CI `tests-linux`), `test_db_fixture_failures.py` |
 | S01-4 | ST1 | `test_import.py`; CI job `typecheck` |

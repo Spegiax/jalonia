@@ -1,4 +1,5 @@
-# CI of the Jalonia repository (s01). Separate jobs: one failure never hides another.
+# CI of the Jalonia repository (s01). Each check has its own job, or its own step with
+# `if: ${{ !cancelled() }}` in the macos job: one failure never hides another.
 # Never pull_request_target. Actions are pinned by commit SHA (tests/test_pins.py).
 name: ci
 
@@ -89,9 +90,11 @@ jobs:
           # Built from the throwaway password of the service above (S01-Q5).
           TRACECHAIN_TEST_DSN: postgresql://postgres:ci-throwaway-password@127.0.0.1:5432/tracechain_test
 
-  tests-macos:
+  macos:
+    # One job, so it needs one macOS runner (Victor, 2026-12-24). Each check is its own
+    # step and runs even when an earlier check failed; a failed sync still fails the job.
     runs-on: macos-26
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -100,8 +103,13 @@ jobs:
         with:
           version: "0.13.17"
           enable-cache: false
-      - run: uv sync --locked
+      - run: uv sync --locked --all-groups
       - run: uv run pytest -m "not slow and not db"
+        if: ${{ !cancelled() }}
+      - run: uv run pytest -m "slow and not db"
+        if: ${{ !cancelled() }}
+      - run: uv run python scripts/check_licences.py
+        if: ${{ !cancelled() }}
 
   slow-linux:
     runs-on: ubuntu-26.04
@@ -136,20 +144,6 @@ jobs:
           # Built from the throwaway password of the service above (S01-Q5).
           TRACECHAIN_TEST_DSN: postgresql://postgres:ci-throwaway-password@127.0.0.1:5432/tracechain_test
 
-  slow-macos:
-    runs-on: macos-26
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          version: "0.13.17"
-          enable-cache: false
-      - run: uv sync --locked
-      - run: uv run pytest -m "slow and not db"
-
   audit:
     runs-on: ubuntu-26.04
     timeout-minutes: 10
@@ -178,12 +172,8 @@ jobs:
         if: ${{ !cancelled() }}
 
   licences:
-    # Platform markers change the installed set, so both platforms are checked.
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-26.04, macos-26]
-    runs-on: ${{ matrix.runner }}
+    # Platform markers change the installed set: macOS is checked in the macos job.
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1

@@ -373,6 +373,58 @@ def audit_export_problems(workflow: str) -> list[str]:
     return []
 
 
+_UNLESS_CANCELLED = "${{ !cancelled() }}"
+_MACOS_CHECKS = [
+    'uv run pytest -m "not slow and not db"',
+    'uv run pytest -m "slow and not db"',
+    "uv run python scripts/check_licences.py",
+]
+
+
+def _job_keys(body: list[str]) -> list[str]:
+    """The keys of a job body, in order, as written (``runs-on: x``)."""
+    level = _indent(body[0]) if body else -1
+    return [line.strip() for line in body if _indent(line) == level]
+
+
+def macos_job_problems(workflow: str) -> list[str]:
+    """One macOS job, so one runner: its checks are steps that each report a result.
+
+    The job holds only runs-on, timeout-minutes and steps (no matrix, no job ``if``).
+    After checkout, setup-uv and the bare sync, each check is a single ``run`` with
+    ``if: ${{ !cancelled() }}`` and nothing else, so a failing check never skips the
+    next one. Every other job runs on the literal ubuntu-26.04 runner.
+    """
+    jobs, problems = _jobs(workflow)
+    if problems:
+        return problems
+    if "macos" not in jobs:
+        return ["no macos job"]
+    # Literal runners only: an expression or a matrix could put another job on macOS.
+    others = [
+        name
+        for name, body in jobs.items()
+        if name != "macos"
+        and [key for key in _job_keys(body) if key.startswith("runs-on")]
+        != ["runs-on: ubuntu-26.04"]
+    ]
+    if others:
+        return [f"jobs not on a literal ubuntu-26.04 runner: {others}"]
+    body = jobs["macos"]
+    keys = [key.split(":")[0] for key in _job_keys(body)]
+    if keys != ["runs-on", "timeout-minutes", "steps"]:
+        return [f"macos: job keys {keys} instead of runs-on, timeout-minutes, steps"]
+    if "runs-on: macos-26" not in _job_keys(body):
+        return ["macos: not runs-on: macos-26"]
+    steps = _job_steps(body)
+    if steps is None or len(steps) < 3:
+        return ["macos: steps not understood"]
+    expected = [{"run": [check], "if": [_UNLESS_CANCELLED]} for check in _MACOS_CHECKS]
+    if steps[2] != {"run": ["uv sync --locked --all-groups"]} or steps[3:] != expected:
+        return ["macos: the steps are not the sync then the three checks"]
+    return []
+
+
 def jobs_without_timeout(workflow: str) -> list[str]:
     """Every job carries its own ``timeout-minutes``, at job level."""
     jobs, problems = _jobs(workflow)
@@ -872,3 +924,56 @@ def test_an_audit_that_could_run_on_nothing_is_reported(workflow: str) -> None:
 
 def test_a_job_defined_twice_is_reported() -> None:
     assert jobs_without_timeout(_broken("  format:\n", "  lint:\n")) != []
+
+
+def test_ci_runs_every_macos_check_in_one_job() -> None:
+    assert macos_job_problems(CI.read_text(encoding="utf-8")) == []
+
+
+_IF = "        if: ${{ !cancelled() }}\n"
+_MAC_FAST = '      - run: uv run pytest -m "not slow and not db"\n'
+_MAC_SLOW = '      - run: uv run pytest -m "slow and not db"\n'
+_MAC_LICENCES = "      - run: uv run python scripts/check_licences.py\n" + _IF
+_LICENCES_RUNNER = "macOS is checked in the macos job.\n    runs-on: ubuntu-26.04\n"
+_LICENCES_MATRIX = (
+    "macOS is checked in the macos job.\n    strategy:\n      fail-fast: false\n"
+    "      matrix:\n        runner: [ubuntu-26.04, macos-26]\n"
+    "    runs-on: ${{ matrix.runner }}\n"
+)
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        _broken(_MAC_FAST + _IF, _MAC_FAST),
+        _broken(_MAC_SLOW + _IF, _MAC_SLOW),
+        _broken(_MAC_SLOW + _IF, _MAC_SLOW + "        if: ${{ always() }}\n"),
+        _broken(_MAC_SLOW + _IF, _MAC_SLOW + "        if: false\n"),
+        _broken(_MAC_SLOW + _IF, _MAC_SLOW + _IF + "        timeout-minutes: 1\n"),
+        _broken(_MAC_LICENCES, ""),
+        _broken(_MAC_LICENCES, _MAC_LICENCES.replace(".py", ".py --help")),
+        _broken(_MAC_FAST + _IF + _MAC_SLOW + _IF, _MAC_SLOW + _IF + _MAC_FAST + _IF),
+        _broken(_MAC_FAST, '      - run: uv run pytest -m "not slow"\n'),
+        _broken(
+            "      - run: uv sync --locked --all-groups\n",
+            "      - run: uv sync --locked\n",
+        ),
+        _broken("  macos:\n", "  tests-macos:\n"),
+        _broken("    runs-on: macos-26\n", "    runs-on: macos-15\n"),
+        _broken("    runs-on: macos-26\n", "    runs-on: macOS-26\n"),
+        _broken("    runs-on: macos-26\n", "    if: false\n    runs-on: macos-26\n"),
+        _broken(
+            "    runs-on: macos-26\n",
+            "    runs-on: macos-26\n    strategy:\n      fail-fast: false\n"
+            "      matrix:\n        n: [1, 2]\n",
+        ),
+        _broken(
+            "  slow-linux:\n    runs-on: ubuntu-26.04\n",
+            "  slow-linux:\n    runs-on: macos-26\n",
+        ),
+        _broken(_LICENCES_RUNNER, _LICENCES_MATRIX),
+        _broken(_LICENCES_RUNNER, "    runs-on: ${{ 'ubuntu-26.04' }}\n"),
+    ],
+)
+def test_a_split_or_weakened_macos_job_is_reported(workflow: str) -> None:
+    assert macos_job_problems(workflow) != []
