@@ -1,6 +1,6 @@
 """TC-22: the licence check over fake distribution metadata."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from importlib import metadata
 from pathlib import Path
 
@@ -373,10 +373,7 @@ def test_collapsed_gpl_forms_are_refused_in_the_exceptions_file(
     "fields",
     [
         {"licence": "LGPL"},
-        {"licence": "LGPLv3+"},
         {"licence": "GNU LGPL v3"},
-        {"licence": "GNU Lesser General Public License v3"},
-        {"licence": "GNU Lesser General Public License v2.1 or later"},
         {"licence": "GNU Library General Public License"},
         {"licence": "GNU Library or Lesser General Public License (LGPL)"},
         {"licence": "GNU Lesser-General-Public-License"},
@@ -409,6 +406,101 @@ def test_lgpl_text_is_never_taken_for_gpl(
     covered = check_licences.check_distribution(dist, exceptions_for())
     assert covered.passed
     assert covered.verdict == "PASS (exception: found by hand)"
+
+
+# I2 (Victor): exact LGPL free text, with the identifier each one maps to.
+LGPL_FREE_TEXT = {
+    "LGPLv2.1": "LGPL-2.1-only",
+    "LGPLv2.1+": "LGPL-2.1-or-later",
+    "LGPLv3": "LGPL-3.0-only",
+    "LGPLv3+": "LGPL-3.0-or-later",
+    "GNU Lesser General Public License v2.1": "LGPL-2.1-only",
+    "GNU Lesser General Public License v2.1 or later": "LGPL-2.1-or-later",
+    "GNU Lesser General Public License v3": "LGPL-3.0-only",
+    "GNU Lesser General Public License v3 or later": "LGPL-3.0-or-later",
+}
+
+
+@pytest.mark.parametrize(
+    "variant", [str, str.upper, str.lower, lambda text: f"  {text.swapcase()} \t"]
+)
+@pytest.mark.parametrize("text", list(LGPL_FREE_TEXT))
+def test_exact_lgpl_free_text_passes(
+    tmp_path: Path, text: str, variant: Callable[[str], str]
+) -> None:
+    dist = make_dist(tmp_path, licence=variant(text))
+
+    result = check_licences.check_distribution(dist, {})
+
+    assert result.passed
+    assert result.verdict == "PASS"
+    assert result.licence == LGPL_FREE_TEXT[text]
+
+
+@pytest.mark.parametrize(
+    "licence",
+    [
+        "GPLv2.1",
+        "GPLv2.1+",
+        "GPLv3",
+        "GPLv3+",
+        "AGPLv3",
+        "GNU General Public License v2.1",
+        "GNU General Public License v2.1 or later",
+        "GNU General Public License v3",
+        "GNU General Public License v3 or later",
+        "GNU Affero General Public License v3",
+        "LGPLv3 or GPLv3",
+        "LGPLv3+ OR GPL-3.0-or-later",
+        "GNU Lesser General Public License v3 or GPLv3",
+        "GNU Lesser GPL v3",
+        # Cyrillic ER for P, with the L dropped.
+        "G\u0420Lv3",
+        # Cyrillic IE for the e of General, no Lesser.
+        "GNU G\u0435neral Public License v3",
+    ],
+)
+def test_gpl_lookalikes_of_the_lgpl_table_fail_as_gpl(
+    tmp_path: Path, licence: str
+) -> None:
+    dist = make_dist(tmp_path, licence=licence)
+
+    result = check_licences.check_distribution(dist, exceptions_for())
+
+    assert not result.passed
+    assert result.verdict == "FAIL (GPL or AGPL)"
+
+
+@pytest.mark.parametrize(
+    "licence",
+    [
+        "LGPLv3 only",
+        "LGPL v3",
+        "LGPLv2",
+        "LGPLv3.0",
+        "LGPLv3++",
+        "LGPL-3",
+        "GNU LGPL v3",
+        "GNU Lesser General Public License v3+",
+        "GNU Lesser General Public License version 3",
+        "GNU Lesser General Public License v3 or later.",
+        "GNU  Lesser General Public License v3",
+        # Cyrillic letters inside an exact string: ASCII only, never recognised.
+        "LG\u0420Lv3",
+        "\u04c0GPLv3",
+        "GNU L\u0435sser General Public License v3",
+    ],
+)
+def test_near_misses_of_the_lgpl_table_stay_unrecognised(
+    tmp_path: Path, licence: str
+) -> None:
+    dist = make_dist(tmp_path, licence=licence)
+
+    result = check_licences.check_distribution(dist, {})
+
+    assert not result.passed
+    assert result.verdict == "FAIL (no allowed licence)"
+    assert result.licence.startswith("unrecognised: ")
 
 
 @pytest.mark.parametrize(

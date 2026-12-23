@@ -38,6 +38,16 @@ _FREE_TEXT = {
     "apache 2.0": "Apache-2.0",
     "apache license 2.0": "Apache-2.0",
     "bsd 3-clause": "BSD-3-Clause",
+    # I2 (Victor): LGPL only when the version and "only" or "or later" are certain.
+    # "LGPL", "GNU LGPL" and "GNU Lesser General Public License" stay unrecognised.
+    "lgplv2.1": "LGPL-2.1-only",
+    "lgplv2.1+": "LGPL-2.1-or-later",
+    "lgplv3": "LGPL-3.0-only",
+    "lgplv3+": "LGPL-3.0-or-later",
+    "gnu lesser general public license v2.1": "LGPL-2.1-only",
+    "gnu lesser general public license v2.1 or later": "LGPL-2.1-or-later",
+    "gnu lesser general public license v3": "LGPL-3.0-only",
+    "gnu lesser general public license v3 or later": "LGPL-3.0-or-later",
 }
 
 _OSI = "License :: OSI Approved :: "
