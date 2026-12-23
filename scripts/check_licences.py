@@ -151,7 +151,10 @@ def load_exceptions(path: Path) -> dict[tuple[str, str], LicenceException]:
 
 
 def _spdx_allowed(expression: str) -> bool:
-    """True only for a well-formed expression satisfied by allowed identifiers."""
+    """True only for a well-formed expression whose identifiers are all allowed.
+
+    OR is no escape: ``MIT OR LicenseRef-x`` fails (D93). GPL is searched separately.
+    """
     tokens: list[str] = _SPDX_TOKEN.findall(expression)
     if not tokens or len(tokens) > _MAX_SPDX_TOKENS:
         return False
@@ -200,7 +203,9 @@ def _spdx_allowed(expression: str) -> bool:
         while peek() in ("OR", "or"):
             take()
             right = all_of()
-            value = value or right
+            # D93, Victor's decision: an unknown identifier (or a WITH) fails even
+            # inside OR, so every branch must be allowed, as with AND.
+            value = value and right
         return value
 
     try:

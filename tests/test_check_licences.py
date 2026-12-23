@@ -50,6 +50,7 @@ def exceptions_for(
         {"expression": "gpl-3.0-only"},
         {"expression": "GPL-2.0-only WITH Classpath-exception-2.0"},
         {"expression": "MIT OR GPL-3.0-only"},
+        {"expression": "MIT OR LicenseRef-x OR GPL-3.0-only"},
         {"expression": "(MIT OR Apache-2.0) AND AGPL-3.0-or-later"},
         {"expression": "LicenseRef-GPL"},
         {"expression": "MIT", "licence": "GPL"},
@@ -115,8 +116,9 @@ def test_gpl_and_agpl_fail_even_with_an_exception(
         {"expression": "LGPL-3.0-only"},
         {"expression": "LGPL-3.0-or-later"},
         {"expression": "Apache-2.0 OR BSD-2-Clause"},
-        {"expression": "MIT AND (Apache-2.0 OR LicenseRef-other)"},
-        {"expression": "MIT OR LicenseRef-other AND LicenseRef-more"},
+        {"expression": "MIT AND (Apache-2.0 OR BSD-3-Clause)"},
+        {"expression": "(MIT OR ISC) AND LGPL-3.0-or-later"},
+        {"expression": "mit or apache-2.0"},
         {"licence": "MIT"},
         {"licence": "  mit license  "},
         {"licence": "Apache 2.0"},
@@ -182,6 +184,14 @@ def test_allowed_licences_pass(tmp_path: Path, fields: dict[str, object]) -> Non
         {"expression": "\uff2d\uff29\uff34"},
         {"licence": "I\u017fc"},
         {"licence": "mit licen\u017fe"},
+        # D93, Victor's decision: an unknown identifier fails even inside OR.
+        {"expression": "MIT OR LicenseRef-x"},
+        {"expression": "LicenseRef-x OR MIT"},
+        {"expression": "MIT AND (Apache-2.0 OR LicenseRef-other)"},
+        {"expression": "MIT OR LicenseRef-other AND LicenseRef-more"},
+        {"expression": "MIT OR Zlib"},
+        {"expression": "Apache-2.0 WITH LLVM-exception OR MIT"},
+        {"expression": "MIT OR (Apache-2.0 WITH LLVM-exception)"},
     ],
 )
 def test_missing_or_unknown_licence_fails(
@@ -201,6 +211,7 @@ def test_missing_or_unknown_licence_fails(
         {},
         {"licence": "Proprietary"},
         {"expression": "Zlib"},
+        {"expression": "MIT OR LicenseRef-x"},
     ],
 )
 def test_exception_covers_one_exact_version(
