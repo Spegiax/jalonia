@@ -124,7 +124,9 @@ _SPDX_IDENTIFIER = re.compile(r"[A-Za-z0-9.+:-]+")
 # PEP 508 distribution name, ASCII only. Such a name cannot start a GitHub Actions
 # workflow command ("::") at the start of an output line.
 _DIST_NAME = re.compile(r"[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]")
-_SPDX_OPERATORS = frozenset({"AND", "OR", "WITH", "and", "or", "with"})
+# Upper case only (SPDX): "mit or apache-2.0" or "MIT With x" fails. An operator
+# word in any other case is never taken for an identifier either.
+_SPDX_OPERATORS = frozenset({"AND", "OR", "WITH"})
 _MAX_SPDX_TOKENS = 100
 _MAX_SHOWN = 80
 _EXCEPTION_KEYS = frozenset({"name", "version", "licence", "reason"})
@@ -228,7 +230,7 @@ def _spdx_allowed(expression: str) -> bool:
 
     def identifier() -> str:
         token = take()
-        if token in _SPDX_OPERATORS or not _SPDX_IDENTIFIER.fullmatch(token):
+        if token.upper() in _SPDX_OPERATORS or not _SPDX_IDENTIFIER.fullmatch(token):
             raise ValueError("identifier expected")
         return token
 
@@ -240,7 +242,7 @@ def _spdx_allowed(expression: str) -> bool:
                 raise ValueError("closing parenthesis expected")
             return value
         value = identifier().casefold() in _ALLOWED_FOLDED
-        if peek() in ("WITH", "with"):
+        if peek() == "WITH":
             take()
             identifier()
             return False
@@ -248,7 +250,7 @@ def _spdx_allowed(expression: str) -> bool:
 
     def all_of() -> bool:
         value = operand()
-        while peek() in ("AND", "and"):
+        while peek() == "AND":
             take()
             # Parse first: the right operand is consumed whatever the left one is.
             right = operand()
@@ -257,7 +259,7 @@ def _spdx_allowed(expression: str) -> bool:
 
     def any_of() -> bool:
         value = all_of()
-        while peek() in ("OR", "or"):
+        while peek() == "OR":
             take()
             right = all_of()
             # D93, Victor's decision: an unknown identifier (or a WITH) fails even

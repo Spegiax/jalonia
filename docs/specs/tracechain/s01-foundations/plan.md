@@ -124,6 +124,7 @@ Written by impl-standard (c3558a9), at the level the CLAUDE.md table then gave t
   - classifiers "GNU General Public License" and "GNU Affero General Public License" (any version suffix).
   A GPL or AGPL hit fails the distribution, even inside `OR` (V-4 a) and even if another source is permissive; no exception lifts it (V-4 d).
 - Then the licence must be allowed (V-2):
+  - SPDX operators in upper case only (`AND`, `OR`, `WITH`; Victor, 2026-12-23, m4): `mit or apache-2.0` fails.
   - SPDX expressions: every identifier must be allowed, under `AND` and under `OR` alike (D93, Victor, 2026-12-23: an unknown identifier fails even inside `OR`, so `MIT OR LicenseRef-x` fails); parentheses supported; any other `WITH` or unknown identifier fails the expression.
   - Added by the critical review of ST4 (2026-12-23), all on the deny side: text is NFKC-normalised and invisible format characters are removed before the GPL search; SPDX identifiers and recognised free text are ASCII only (no lookalikes); the GPL search covers any classifier starting with "license", case-insensitive; a distribution name that is not a valid PEP 508 name fails and is never printed at the start of a line (no CI log command injection); the exceptions file refuses an entry with a GPL or AGPL licence or an invalid name.
   - `License` free text: recognised only through a fixed table of exact strings (case-insensitive, trimmed), for example `MIT`, `MIT License`, `Apache 2.0`, `Apache-2.0`, `Apache License 2.0`, `BSD-3-Clause`, `BSD 3-Clause`, `ISC`, `LGPL-3.0-only`; anything else is unrecognised.
@@ -146,7 +147,7 @@ Written by impl-standard (c3558a9), at the level the CLAUDE.md table then gave t
 - `licences`: `uv sync --locked --all-groups`, then `uv run python scripts/check_licences.py`.
 - `compose-config` (Linux): `docker compose -f deploy/docker-compose.yml config` without `POSTGRES_PASSWORD` must fail (the step asserts the non-zero exit); with a dummy value, the output must hold `host_ip: 127.0.0.1` for the published port and no other host IP.
 - No `|| true`, no `continue-on-error`, nothing that turns a failure or pytest exit code 5 into success.
-- `tests/test_pins.py` (plain text parsing, no YAML dependency): every `uses:` is a 40-hex SHA followed by a version comment; the uv version in `setup-uv` equals `required-version`; the PostgreSQL image reference in compose equals the one in the workflow and carries a digest.
+- `tests/test_pins.py` (plain text parsing, no YAML dependency): every `uses:` is a 40-hex SHA followed by a version comment; the uv version in `setup-uv` equals `required-version`; the PostgreSQL image reference in compose equals the one in the workflow and carries a digest. Added on 2026-12-23 (security review MIN-4, Victor): triggers exactly pull_request and push on develop, no `pull_request_target`, `workflow_dispatch` or `workflow_run`; a single top-level `permissions: contents: read`; `persist-credentials: false` on every checkout and `enable-cache: false` on every setup-uv; no `continue-on-error`, `|| true` or `|| :`; `timeout-minutes` on every job; every requirement of `.github/requirements/pip-audit.txt` pinned with `==` and a sha256 hash. Each check has negative tests on broken copies.
 - Proves: S01-1 (CI part), S01-5 (automated), TC-22 (real run), the CI rules of the spec.
 
 ## Order
