@@ -20,7 +20,7 @@ jalonia-tracechain = { workspace = true }
 dev = [
     "ruff>=0.17.8",
     "mypy>=2.5.0",
-    "pytest>=9.2.0",
+    "pytest>=9.1.0",
     "psycopg[binary]>=3.3.11",
 ]
 
