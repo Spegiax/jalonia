@@ -74,6 +74,7 @@ Tests that prove an integrity or security property run against the real PostgreS
 ## Workflow
 
 1. The main session (architect) reads the contract and the spec, and writes `plan.md`: subtasks, level of each, test of each test case of the spec, and a line "Security review: yes/no" with its reason. Use as a reminder, not a rule: dependencies, CI, Docker, SQL, roles, trust boundaries.
+   The orchestration may edit a spec only to apply a decision Victor has made, citing it in the commit and the PR. Any other change to a spec or a contract is proposed to Victor first.
 2. **plan-reviewer** reviews the plan. The architect then presents plan and review to Victor and waits for his approval, including the security review decision, which Victor makes case by case.
 3. Each subtask goes to the implementer of its level (below). Sub-agents never commit.
 4. After each subtask, the orchestration runs lint, format check, type check and fast tests, then commits.
