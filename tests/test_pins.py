@@ -132,7 +132,7 @@ _EXPECTED_PERMISSIONS = ["  contents: read"]
 _PERMISSIONS_KEY = re.compile(r"\bpermissions[\"']?\s*:")
 _JOB_KEY = re.compile(r"^\s*[\w-]+:\s*$")
 _TIMEOUT = re.compile(r"^\s*timeout-minutes:\s*\d+\s*$")
-_OR_TRUE = re.compile(r"\|\|\s*(?:true|:)(?![\w-])")
+_OR_TRUE = re.compile(r"\|\|\s*(?:true|:|exit\s+0|echo)(?![\w-])")
 _HASHED_REQUIREMENT = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._-]*==[A-Za-z0-9.+!-]+(?: --hash=sha256:[0-9a-f]{64})+$"
 )
@@ -217,7 +217,9 @@ _SHELL_KEY = re.compile(r"\b(?:shell|defaults)[\"']?\s*:")
 
 
 def shell_problems(workflow: str) -> list[str]:
-    """No continue-on-error, no ``|| true``, no ``|| :``, no shell but plain bash.
+    """No continue-on-error, no ``|| true``, ``|| :``, ``|| exit 0`` or ``|| echo``.
+
+    No shell but plain bash either.
 
     ``shell: bash`` runs ``bash -eo pipefail``; a custom template such as
     ``bash {0}`` or another shell would let a failing command inside a script pass.
@@ -425,6 +427,81 @@ def macos_job_problems(workflow: str) -> list[str]:
     return []
 
 
+_IF_FALSE = re.compile(r"^\s*(?:- )?if:\s*(?:false|\$\{\{\s*false\s*\}\})\s*$")
+
+
+def disabled_problems(workflow: str) -> list[str]:
+    """No job or step is switched off with ``if: false``."""
+    return [line.strip() for line in _code_lines(workflow) if _IF_FALSE.match(line)]
+
+
+def matrix_problems(workflow: str) -> list[str]:
+    """No ``fail-fast: true``; every job with a matrix declares ``fail-fast: false``."""
+    problems = [
+        line.strip()
+        for line in _code_lines(workflow)
+        if "fail-fast" in line and line.strip() != "fail-fast: false"
+    ]
+    jobs, errors = _jobs(workflow)
+    if errors:
+        return problems + errors
+    for name, body in jobs.items():
+        if not any(line.strip().startswith("matrix:") for line in body):
+            continue
+        level = _indent(body[0])
+        strategy = [
+            i
+            for i, line in enumerate(body)
+            if _indent(line) == level and line.strip() == "strategy:"
+        ]
+        children = []
+        if len(strategy) == 1:
+            for line in body[strategy[0] + 1 :]:
+                if _indent(line) <= level:
+                    break
+                if _indent(line) == level + 2:
+                    children.append(line.strip())
+        if "fail-fast: false" not in children:
+            problems.append(f"{name}: a matrix without strategy fail-fast: false")
+    return problems
+
+
+_AUDIT_RUNS = [
+    "'uv pip install --no-config --require-hashes --no-deps --only-binary :all:"
+    ' --python "$RUNNER_TEMP/audit-venv" -r .github/requirements/pip-audit.txt\'',
+    '\'"$RUNNER_TEMP/audit-venv/bin/pip-audit" --strict --disable-pip --require-hashes'
+    ' -r "$RUNNER_TEMP/requirements.txt"\'',
+    '\'"$RUNNER_TEMP/audit-venv/bin/pip-audit" --strict --disable-pip --require-hashes'
+    " -r .github/requirements/pip-audit.txt'",
+]
+
+
+def audit_run_problems(workflow: str) -> list[str]:
+    """No ``uvx``; the hashed install, the audit and the self-audit are all there."""
+    problems = [line.strip() for line in _code_lines(workflow) if "uvx" in line]
+    jobs, errors = _jobs(workflow)
+    steps = _job_steps(jobs.get("audit", [])) if not errors else None
+    if steps is None:
+        return problems + (errors or ["audit: steps not understood"])
+    runs = [step["run"][0] for step in steps if "run" in step]
+    problems += [f"audit: missing step {run}" for run in _AUDIT_RUNS if run not in runs]
+    return problems
+
+
+_LICENCE_STEP = {"run": ["uv run python scripts/check_licences.py"]}
+
+
+def licence_step_problems(workflow: str) -> list[str]:
+    """The licence check runs in the Linux licences job and in the macos job."""
+    jobs, errors = _jobs(workflow)
+    steps = _job_steps(jobs.get("licences", [])) if not errors else None
+    if steps is None:
+        return errors or ["licences: steps not understood"]
+    if _LICENCE_STEP not in steps:
+        return ["licences: no licence check step"]
+    return macos_job_problems(workflow)
+
+
 def jobs_without_timeout(workflow: str) -> list[str]:
     """Every job carries its own ``timeout-minutes``, at job level."""
     jobs, problems = _jobs(workflow)
@@ -562,6 +639,16 @@ def test_workflow_security_properties(path: Path) -> None:
     assert jobs_without_timeout(text) == []
     assert unknown_actions(text) == []
     assert job_structure_problems(text) == []
+    assert disabled_problems(text) == []
+    assert matrix_problems(text) == []
+
+
+def test_ci_audit_is_hashed_and_audits_itself() -> None:
+    assert audit_run_problems(CI.read_text(encoding="utf-8")) == []
+
+
+def test_ci_runs_the_licence_check_on_linux_and_macos() -> None:
+    assert licence_step_problems(CI.read_text(encoding="utf-8")) == []
 
 
 def test_ci_audit_never_runs_on_an_empty_export() -> None:
@@ -977,3 +1064,107 @@ _LICENCES_MATRIX = (
 )
 def test_a_split_or_weakened_macos_job_is_reported(workflow: str) -> None:
     assert macos_job_problems(workflow) != []
+
+
+# N-1 (Victor, 2026-12-24): accidental weakenings of the audit, of a step or job,
+# of a matrix and of the licence check.
+
+_AUDIT_SELF = (
+    '      - run: \'"$RUNNER_TEMP/audit-venv/bin/pip-audit" --strict --disable-pip'
+    " --require-hashes -r .github/requirements/pip-audit.txt'\n"
+)
+_AUDIT_PROJECT = '-r "$RUNNER_TEMP/requirements.txt"\''
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        _broken(_AUDIT_SELF, "      - run: uvx pip-audit==2.10.1 -r x.txt\n"),
+        _broken("--require-hashes --no-deps", "--no-deps"),
+        _broken("--require-hashes " + _AUDIT_PROJECT, _AUDIT_PROJECT),
+        _broken(
+            "--require-hashes -r .github/requirements/pip-audit.txt'",
+            "-r .github/requirements/pip-audit.txt'",
+        ),
+        _broken(_AUDIT_SELF + _IF, ""),
+        _broken("  audit:\n", "  vulnerabilities:\n"),
+    ],
+)
+def test_a_weakened_audit_is_reported(workflow: str) -> None:
+    assert audit_run_problems(workflow) != []
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        _broken(_RUFF, _RUFF + "        if: false\n"),
+        _broken(_IF, "        if: false\n"),
+        _broken(_IF, "        if: ${{ false }}\n"),
+        _broken("  lint:\n    runs-on:", "  lint:\n    if: false\n    runs-on:"),
+    ],
+)
+def test_a_disabled_step_or_job_is_reported(workflow: str) -> None:
+    assert disabled_problems(workflow) != []
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        _broken("uv run ruff check .", "uv run ruff check . || exit 0"),
+        _broken("uv run ruff check .", "uv run ruff check . ||exit 0"),
+        _broken("uv run ruff check .", "uv run ruff check . || echo lint failed"),
+    ],
+)
+def test_an_exit_or_echo_after_a_failure_is_reported(workflow: str) -> None:
+    assert shell_problems(workflow) != []
+
+
+_LINT_RUNNER = "  lint:\n    runs-on: ubuntu-26.04\n"
+_MATRIX = "      matrix:\n        n: [1, 2]\n"
+_RUNNER = "    runs-on: ubuntu-26.04\n"
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        _broken(_LINT_RUNNER, "  lint:\n    strategy:\n" + _MATRIX + _RUNNER),
+        _broken(
+            _LINT_RUNNER,
+            "  lint:\n    strategy:\n      fail-fast: true\n" + _MATRIX + _RUNNER,
+        ),
+        _broken(
+            _LINT_RUNNER,
+            "  lint:\n    strategy:\n"
+            + _MATRIX
+            + "        fail-fast: false\n"
+            + _RUNNER,
+        ),
+        _broken(
+            _LINT_RUNNER,
+            "  lint:\n    strategy:\n      fail-fast: ${{ false }}\n"
+            + _MATRIX
+            + _RUNNER,
+        ),
+    ],
+)
+def test_a_matrix_without_fail_fast_false_is_reported(workflow: str) -> None:
+    assert matrix_problems(workflow) != []
+
+
+_LINUX_LICENCES = (
+    "      - run: uv run python scripts/check_licences.py\n\n  compose-config:"
+)
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        _broken(_LINUX_LICENCES, "\n  compose-config:"),
+        _broken(_LINUX_LICENCES, _LINUX_LICENCES.replace("licences.py", "licenses.py")),
+        _broken(_LINUX_LICENCES, _LINUX_LICENCES.replace("\n\n", "\n" + _IF + "\n")),
+        _broken(_MAC_LICENCES, ""),
+        _broken("  licences:\n", "  licence-check:\n"),
+    ],
+)
+def test_a_removed_licence_check_is_reported(workflow: str) -> None:
+    assert licence_step_problems(workflow) != []
