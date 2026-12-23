@@ -69,6 +69,7 @@ Tests that prove an integrity or security property run against the real PostgreS
 
 - Base branch: `develop`. One branch per task: `feature/<brick>-<task>`, created from `develop`.
 - PRs target `develop`. Never push to `main` or `develop`, never merge, never `push --force`. `main` only receives releases, merged by Victor.
+- No co-author line, no AI or tool attribution, in commits, PRs, comments or files.
 
 ## Workflow
 
