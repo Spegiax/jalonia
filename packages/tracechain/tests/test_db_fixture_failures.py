@@ -244,3 +244,159 @@ def test_unmarked_database_test_is_not_deselected_silently(
 
     assert result.ret == pytest.ExitCode.INTERRUPTED
     result.stdout.fnmatch_lines(["*without the 'db' marker*"])
+
+
+# A byte 0xff after the sentinel. Python decodes it as the surrogate U+DCFF, and
+# monkeypatch.setenv encodes it back to 0xff (surrogateescape) in the subprocess.
+NON_UTF8_DSN = f"postgresql://postgres:{SENTINEL}\udcff@127.0.0.1:1/tracechain_test"
+NON_UTF8_DSN_BYTES = (
+    b"postgresql://postgres:" + SENTINEL.encode() + b"\xff@127.0.0.1:1/tracechain_test"
+)
+VARIANTS = {"default": [], "verbose": ["-vv", "-l", "--tb=long"]}
+
+
+def assert_no_dsn_leak(dsn: str, output: str) -> None:
+    assert SENTINEL not in output
+    assert dsn not in output
+    # Report only the count: the fragments themselves would be DSN parts.
+    assert len(leaked_dsn_substrings(dsn, output)) == 0
+
+
+def test_non_utf8_dsn_reaches_the_inner_run(
+    inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Proves the inner run receives the raw byte 0xff, not a cleaned value.
+    monkeypatch.setenv(DSN_VARIABLE, NON_UTF8_DSN)
+    inner.makepyfile(
+        test_inner=(
+            "import os\n\n"
+            "def test_receives_the_byte():\n"
+            f"    raw = os.environb[{DSN_VARIABLE.encode()!r}]\n"
+            f"    same = raw == {NON_UTF8_DSN_BYTES!r}\n"
+            "    assert same\n"
+        )
+    )
+
+    result = inner.runpytest_subprocess()
+
+    result.assert_outcomes(passed=1, failed=0, errors=0, skipped=0)
+    assert result.ret == pytest.ExitCode.OK
+
+
+@pytest.mark.parametrize("extra_args", VARIANTS.values(), ids=VARIANTS.keys())
+def test_non_utf8_dsn_fails_without_leaking_it(
+    inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, extra_args: list[str]
+) -> None:
+    monkeypatch.setenv(DSN_VARIABLE, NON_UTF8_DSN)
+    inner.makepyfile(test_inner=MARKED_TEST)
+
+    result = inner.runpytest_subprocess("-m", "db", *extra_args)
+
+    # Outcome: one setup error, nothing else. The type name proves the
+    # UnicodeEncodeError path ran.
+    assert_one_setup_error(result)
+    result.stdout.fnmatch_lines(
+        [
+            f"*cannot connect to the test database named by {DSN_VARIABLE}"
+            " (UnicodeEncodeError)*"
+        ]
+    )
+    output = output_of(result)
+    assert_no_dsn_leak(NON_UTF8_DSN, output)
+    assert "\\udcff" not in output
+    assert "\\xff" not in output
+
+
+FAILING_USERS_OF_PG_DSN = {
+    "test": (
+        "import pytest\n\n"
+        "@pytest.mark.db\n"
+        "def test_fails_on_purpose(pg_dsn):\n"
+        "    assert pg_dsn is None\n"
+    ),
+    "fixture": (
+        "import pytest\n\n"
+        "@pytest.fixture\n"
+        "def broken(pg_dsn):\n"
+        "    raise RuntimeError('fails on purpose')\n\n"
+        "@pytest.mark.db\n"
+        "def test_uses_broken(broken):\n"
+        "    pass\n"
+    ),
+}
+# Exact outcome per case: a failing test body is a failure, a failing fixture an error.
+EXPECTED_OUTCOME = {
+    "test": {"failed": 1, "errors": 0},
+    "fixture": {"failed": 0, "errors": 1},
+}
+
+
+@pytest.mark.parametrize("case", FAILING_USERS_OF_PG_DSN.keys())
+@pytest.mark.parametrize("extra_args", VARIANTS.values(), ids=VARIANTS.keys())
+def test_failing_user_of_pg_dsn_never_prints_it(
+    inner: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    extra_args: list[str],
+) -> None:
+    monkeypatch.setenv(DSN_VARIABLE, UNREACHABLE_DSN)
+    inner.makepyfile(test_inner=FAILING_USERS_OF_PG_DSN[case])
+
+    result = inner.runpytest_subprocess("-m", "db", *extra_args)
+
+    result.assert_outcomes(
+        **EXPECTED_OUTCOME[case],
+        passed=0,
+        skipped=0,
+        xpassed=0,
+        xfailed=0,
+        deselected=0,
+    )
+    assert result.ret == pytest.ExitCode.TESTS_FAILED
+    if case == "test":
+        # The value pytest prints for the argument is the redacted form.
+        result.stdout.fnmatch_lines([f"*<{DSN_VARIABLE} redacted>*"])
+    output = output_of(result)
+    assert_no_dsn_leak(UNREACHABLE_DSN, output)
+    assert "127.0.0.1:1" not in output
+
+
+REDACTED_DSN_CHECKS = f"""
+import copy
+import pickle
+
+import pytest
+
+SENTINEL = {SENTINEL!r}
+
+
+@pytest.mark.db
+def test_redacted(pg_dsn):
+    shown = [repr(pg_dsn), str(pg_dsn), f"{{pg_dsn}}", f"{{pg_dsn!r}}", "%s" % pg_dsn]
+    leaked = any(SENTINEL in text for text in shown)
+    assert not leaked
+    assert repr(pg_dsn) == "<{DSN_VARIABLE} redacted>"
+    assert not hasattr(pg_dsn, "__dict__")
+    with pytest.raises(AttributeError):
+        pg_dsn.extra = 1
+    with pytest.raises(AttributeError):
+        del pg_dsn._reveal
+    with pytest.raises(TypeError):
+        pickle.dumps(pg_dsn)
+    with pytest.raises(TypeError):
+        copy.copy(pg_dsn)
+    revealed = SENTINEL in pg_dsn.reveal()
+    assert revealed
+"""
+
+
+def test_redacted_dsn_hides_the_value_everywhere_but_reveal(
+    inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(DSN_VARIABLE, UNREACHABLE_DSN)
+    inner.makepyfile(test_inner=REDACTED_DSN_CHECKS)
+
+    result = inner.runpytest_subprocess("-m", "db")
+
+    result.assert_outcomes(passed=1, failed=0, errors=0, skipped=0)
+    assert result.ret == pytest.ExitCode.OK
