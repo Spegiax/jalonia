@@ -1,0 +1,219 @@
+# CI of the Jalonia repository (s01). Separate jobs: one failure never hides another.
+# Never pull_request_target. Actions are pinned by commit SHA (tests/test_pins.py).
+name: ci
+
+on:
+  pull_request:
+    branches: [develop]
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run ruff check .
+
+  format:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run ruff format --check .
+
+  typecheck:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run mypy --strict -p jalonia.tracechain
+      - run: uv run mypy --strict scripts
+        if: ${{ !cancelled() }}
+
+  tests-linux:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        # Same reference as deploy/docker-compose.yml.
+        image: postgres:18.7-trixie@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+        env:
+          # Literal throwaway value: protects only an ephemeral database reachable from this job. Sole exception to rule 7 (S01-Q5).
+          POSTGRES_PASSWORD: ci-throwaway-password
+          POSTGRES_DB: tracechain_test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d tracechain_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+          --health-start-period 5s
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run pytest -m "not slow"
+        env:
+          # Built from the throwaway password of the service above (S01-Q5).
+          TRACECHAIN_TEST_DSN: postgresql://postgres:ci-throwaway-password@127.0.0.1:5432/tracechain_test
+
+  tests-macos:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run pytest -m "not slow and not db"
+
+  slow-linux:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        # Same reference as deploy/docker-compose.yml.
+        image: postgres:18.7-trixie@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+        env:
+          # Literal throwaway value: protects only an ephemeral database reachable from this job. Sole exception to rule 7 (S01-Q5).
+          POSTGRES_PASSWORD: ci-throwaway-password
+          POSTGRES_DB: tracechain_test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d tracechain_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+          --health-start-period 5s
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run pytest -m slow
+        env:
+          # Built from the throwaway password of the service above (S01-Q5).
+          TRACECHAIN_TEST_DSN: postgresql://postgres:ci-throwaway-password@127.0.0.1:5432/tracechain_test
+
+  slow-macos:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run pytest -m "slow and not db"
+
+  audit:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv export --locked --all-groups --no-emit-workspace --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"
+      - run: uvx --python 3.14.11 pip-audit==2.10.1 --strict --disable-pip --require-hashes -r "$RUNNER_TEMP/requirements.txt"
+
+  licences:
+    # Platform markers change the installed set, so both platforms are checked.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked --all-groups
+      - run: uv run python scripts/check_licences.py
+
+  compose-config:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked
+      - name: Compose refuses to start without POSTGRES_PASSWORD
+        shell: bash
+        run: |
+          if env -u POSTGRES_PASSWORD docker compose -f deploy/docker-compose.yml config > /dev/null 2> "$RUNNER_TEMP/compose.err"; then
+            echo "compose accepted a missing POSTGRES_PASSWORD"
+            exit 1
+          fi
+          # It must fail for this reason, not for an unrelated one.
+          grep -F "set POSTGRES_PASSWORD in deploy/.env" "$RUNNER_TEMP/compose.err"
+      - name: Compose publishes on 127.0.0.1 only
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          POSTGRES_PASSWORD=dummy docker compose -f deploy/docker-compose.yml config > "$RUNNER_TEMP/compose.yml"
+          # One target line per port: each one must carry the loopback host IP, and no other one.
+          ports=$(grep -cE '^ +target: ' "$RUNNER_TEMP/compose.yml")
+          host_ips=$(grep -cE '^ +host_ip: ' "$RUNNER_TEMP/compose.yml")
+          loopback=$(grep -cE '^ +host_ip: 127\.0\.0\.1$' "$RUNNER_TEMP/compose.yml")
+          echo "ports=$ports host_ips=$host_ips loopback=$loopback"
+          test "$ports" -eq "$loopback"
+          test "$host_ips" -eq "$loopback"
