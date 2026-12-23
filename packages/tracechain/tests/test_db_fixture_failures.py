@@ -113,6 +113,9 @@ def test_unreachable_database_fails_without_leaking_the_dsn(
     assert SENTINEL not in output
     assert UNREACHABLE_DSN not in output
     assert "127.0.0.1:1" not in output
+    # Same fragment detector as the malformed DSNs: the driver message names the host
+    # and port separately, so whole-string checks alone would miss it.
+    assert len(leaked_dsn_substrings(UNREACHABLE_DSN, output)) == 0
 
 
 def leaked_dsn_substrings(dsn: str, output: str) -> list[str]:
