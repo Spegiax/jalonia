@@ -50,6 +50,21 @@ def output_of(result: pytest.RunResult) -> str:
     return "\n".join([*result.outlines, *result.errlines])
 
 
+def assert_one_setup_error(result: pytest.RunResult) -> None:
+    """The inner db test ends as exactly one setup error and nothing else."""
+    result.assert_outcomes(
+        errors=1,
+        passed=0,
+        skipped=0,
+        failed=0,
+        xpassed=0,
+        xfailed=0,
+        deselected=0,
+    )
+    assert result.ret == pytest.ExitCode.TESTS_FAILED
+    assert result.ret != pytest.ExitCode.OK
+
+
 @pytest.mark.parametrize("value", [None, "", "   "], ids=["unset", "empty", "blank"])
 def test_missing_dsn_fails_and_never_skips(
     inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, value: str | None
@@ -61,8 +76,8 @@ def test_missing_dsn_fails_and_never_skips(
     result = inner.runpytest_subprocess("-m", "db")
 
     # A fixture failure is reported as a setup error: the test fails, it is not skipped.
-    result.assert_outcomes(errors=1)
-    assert result.ret == pytest.ExitCode.TESTS_FAILED
+    # Exact outcome, so that any drift (skip, pass, deselection) fails this test.
+    assert_one_setup_error(result)
     result.stdout.fnmatch_lines([f"*{DSN_VARIABLE} is not set*"])
 
 
@@ -77,8 +92,7 @@ def test_unreachable_database_fails_without_leaking_the_dsn(
 
     result = inner.runpytest_subprocess("-m", "db", *extra_args)
 
-    result.assert_outcomes(errors=1)
-    assert result.ret == pytest.ExitCode.TESTS_FAILED
+    assert_one_setup_error(result)
     result.stdout.fnmatch_lines(
         [f"*cannot connect to the test database named by {DSN_VARIABLE}*"]
     )
