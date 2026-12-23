@@ -163,7 +163,13 @@ jobs:
           enable-cache: false
       - run: uv sync --locked
       - run: uv export --locked --all-groups --no-emit-workspace --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"
-      - run: uvx --python 3.14.11 pip-audit==2.10.1 --strict --disable-pip --require-hashes -r "$RUNNER_TEMP/requirements.txt"
+      # pip-audit and all its dependencies come from a hashed requirements file, in a throwaway environment.
+      - run: uv venv --no-config --python 3.14.11 "$RUNNER_TEMP/audit-venv"
+      - run: 'uv pip install --no-config --require-hashes --no-deps --only-binary :all: --python "$RUNNER_TEMP/audit-venv" -r .github/requirements/pip-audit.txt'
+      - run: '"$RUNNER_TEMP/audit-venv/bin/pip-audit" --strict --disable-pip --require-hashes -r "$RUNNER_TEMP/requirements.txt"'
+      # The audit tool itself is audited too.
+      - run: '"$RUNNER_TEMP/audit-venv/bin/pip-audit" --strict --disable-pip --require-hashes -r .github/requirements/pip-audit.txt'
+        if: ${{ !cancelled() }}
 
   licences:
     # Platform markers change the installed set, so both platforms are checked.

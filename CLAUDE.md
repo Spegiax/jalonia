@@ -34,7 +34,7 @@ tracechain V1 only (D56, D58). Contract: `docs/specs/tracechain/contract-v1.md`,
 | Type check | `uv run mypy --strict -p jalonia.tracechain` |
 | Tests (fast) | `uv run pytest -m "not slow"` |
 | Tests (slow: concurrency, kills, restarts, 100,000 entries) | `uv run pytest -m slow` |
-| Dependency audit | `uvx pip-audit==<version>` over the requirements exported from `uv.lock`; version pinned in the s01 plan. Stable tools only: no uv preview feature |
+| Dependency audit | pip-audit installed with `--require-hashes` from `.github/requirements/pip-audit.txt`, run over the requirements exported from `uv.lock` (see the `audit` job of `.github/workflows/ci.yml`). Stable tools only: no uv preview feature |
 | Licence check | The CI job defined in the tracechain V1 plan (fails on GPL or AGPL, allows LGPL per D86) |
 | Test database | `docker compose -f deploy/docker-compose.yml up -d postgres`; tests read `TRACECHAIN_TEST_DSN` |
 

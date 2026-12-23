@@ -53,7 +53,7 @@ Any tracechain code (s02 to s04), the database schema and roles (s03), Jaeger, C
 
 ### Dependency audit
 
-- `pip-audit`, run with `uvx` at a pinned version, over the dependencies exported from `uv.lock`. A known vulnerability fails the job. `uv audit` is not used while it is a uv preview feature (stable tools only).
+- `pip-audit`, at a pinned version and installed with all its dependencies from a hash-pinned requirements file (Victor, 2026-12-23), over the dependencies exported from `uv.lock`. A known vulnerability fails the job. `uv audit` is not used while it is a uv preview feature (stable tools only).
 
 ### Licence check
 
@@ -88,7 +88,7 @@ Any tracechain code (s02 to s04), the database schema and roles (s03), Jaeger, C
 | S01-Q4 | Exact versions (D80) | Not a functional choice: rule of Included 2, applied by the plan |
 | S01-Q5 | Test password in CI | Literal throwaway value in the workflow, sole exception to rule 7 |
 | S01-Q3 | psycopg from s01 | Yes: `psycopg` at runtime (D86), `psycopg[binary]` in the development group, so that no system libpq is needed |
-| S01-Q6 | Dependency audit | `pip-audit` pinned, run with `uvx`; `uv audit` stays out while it is a preview feature |
+| S01-Q6 | Dependency audit | `pip-audit` pinned with its dependencies in a hash-pinned requirements file (changed from `uvx` on 2026-12-23, security review IMP-1); `uv audit` stays out while it is a preview feature |
 | S01-Q1 | PostgreSQL on macOS runners (no Docker there) | `db` tests on Linux only in CI; the rest on Linux and macOS. Locally, on an Intel Mac, `db` tests run against the docker compose PostgreSQL |
 
 ## Open questions

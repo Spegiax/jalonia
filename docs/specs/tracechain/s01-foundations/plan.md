@@ -25,7 +25,7 @@ Rule: latest stable release that has had at least one patch release and is suppo
 | uv_build | `>=0.13.17,<0.14` | Same release line as uv (D94) |
 | uv | 0.13.17 (`[tool.uv] required-version = "==0.13.17"`, same in `setup-uv`) | 0.14.0 (2026-12-17) has no patch release yet; 0.13.17 is the latest patch of 0.13 |
 | PostgreSQL | `postgres:18.7-trixie@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579` | 19.0 (2026-11-19) has no patch release yet; 18.7 is the latest patch of 18. Same reference in compose and CI |
-| pip-audit | 2.10.1, run as `uvx --python 3.14.11 pip-audit==2.10.1` | Latest release, supports 3.14 |
+| pip-audit | 2.10.1 and its 27 dependencies, hash-pinned in `.github/requirements/pip-audit.txt` (from `pip-audit.in`), installed with `--require-hashes` in a throwaway environment on Python 3.14.11 | Latest release, supports 3.14. Hash pinning decided by Victor on 2026-12-23 (security review IMP-1) |
 | actions/checkout | `3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1` | Latest release; tag points directly to this commit |
 | astral-sh/setup-uv | `36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2` | Latest release; tag points directly to this commit |
 | Runners | `ubuntu-26.04`, `macos-26` (arm64) | Latest GA labels in actions/runner-images |
@@ -39,7 +39,7 @@ If a version moves between plan approval and ST1, ST1 keeps the versions above; 
 | --- | --- | --- |
 | `psycopg` | runtime of `jalonia-tracechain` | Named by the spec (D86) |
 | `psycopg[binary]`, `ruff`, `mypy`, `pytest` | development group | Named by the spec |
-| `pip-audit` | run with `uvx`, not in the lock | Named by the spec |
+| `pip-audit` | CI tool, hash-pinned in `.github/requirements/pip-audit.txt`, not in the project lock | Named by the spec |
 | `uv_build` (`>=0.13.17,<0.14`) | build backend of `jalonia-tracechain` | New, approved by Victor (D94). A package needs a build backend; `uv_build` comes from the uv project already used, is stable, supports namespace packages (`module-name = "jalonia.tracechain"`) and adds no other tool. Licence MIT OR Apache-2.0 |
 
 Transitive dependencies come from the lock; the licence check (ST4) covers all of them. A transitive dependency whose licence is outside the allowed list stops ST4 and goes to Victor.
@@ -57,7 +57,7 @@ V-1 to V-5 approved as written below; V-2 and V-4 are recorded as D93, `uv_build
   - c. A `License-Expression` that is present but not recognised (for example `LicenseRef-...`) fails, unless an exception covers it; it never falls back to `License` or the classifiers (PEP 639 makes it authoritative). Only an absent expression, or a `License` free text that is not recognised, falls back to the next source.
   - d. An exception entry never lifts a GPL or AGPL failure; it only covers missing or unknown licences.
 - **V-5 Location of `.env.example`.** Approved: `deploy/.env.example` rather than the root: compose run as CLAUDE.md says (`-f deploy/docker-compose.yml`) reads `.env` from `deploy/` only (checked), so a root `.env` would not be read.
-- **To know (no decision needed):** Python stays on 3.14 because `uv_build` does not declare 3.15 (see Versions; checked again at Victor's request). `uvx pip-audit==2.10.1` pins pip-audit but not its own transitive dependencies; flagged for the security review.
+- **To know (no decision needed):** Python stays on 3.14 because `uv_build` does not declare 3.15 (see Versions; checked again at Victor's request). The audit tool and all its dependencies are hash-pinned (IMP-1, Victor, 2026-12-23).
 
 ## Layout
 
@@ -142,7 +142,7 @@ Written by impl-standard (c3558a9), at the level the CLAUDE.md table then gave t
 - Every job: `actions/checkout` (pinned, `persist-credentials: false`), `astral-sh/setup-uv` (pinned, `version: "0.13.17"`, cache disabled), `uv sync --locked`. Python comes from `.python-version` through uv.
 - Separate jobs, so one failure does not hide another: `lint` (`uv run ruff check .`), `format` (`uv run ruff format --check .`), `typecheck` (`uv run mypy --strict -p jalonia.tracechain`, then `uv run mypy --strict scripts` in a step with `if: ${{ !cancelled() }}`), `tests-linux` (`uv run pytest -m "not slow"`, PostgreSQL service), `tests-macos` (`uv run pytest -m "not slow and not db"`), `slow-linux` (`uv run pytest -m slow`, PostgreSQL service), `slow-macos` (`uv run pytest -m "slow and not db"`), `audit`, `licences` (Linux and macOS: platform markers change the installed set), `compose-config`.
 - PostgreSQL service: same image reference as compose, `pg_isready` health options, `POSTGRES_PASSWORD: ci-throwaway-password` with the comment "Literal throwaway value: protects only an ephemeral database reachable from this job. Sole exception to rule 7 (S01-Q5)." `TRACECHAIN_TEST_DSN` built from it. Known: GitHub prints step `env` in the log header; this is the accepted exception, not an error message or a test report.
-- `audit`: `uv export --locked --all-groups --no-emit-workspace --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"`, then `uvx --python 3.14.11 pip-audit==2.10.1 --strict --disable-pip --require-hashes -r "$RUNNER_TEMP/requirements.txt"`. A known vulnerability, or a dependency that cannot be audited, fails.
+- `audit`: `uv export --locked --all-groups --no-emit-workspace --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"`, then pip-audit installed from `.github/requirements/pip-audit.txt` with `uv pip install --require-hashes --no-deps --only-binary :all:` in a throwaway venv, run with `--strict --disable-pip --require-hashes` over the project requirements and over its own requirements file. A known vulnerability, a dependency that cannot be audited, or a wrong or missing hash, fails. Update: change the version in `pip-audit.in`, regenerate with the command in the header of `pip-audit.txt`, review the diff, commit both files.
 - `licences`: `uv sync --locked --all-groups`, then `uv run python scripts/check_licences.py`.
 - `compose-config` (Linux): `docker compose -f deploy/docker-compose.yml config` without `POSTGRES_PASSWORD` must fail (the step asserts the non-zero exit); with a dummy value, the output must hold `host_ip: 127.0.0.1` for the published port and no other host IP.
 - No `|| true`, no `continue-on-error`, nothing that turns a failure or pytest exit code 5 into success.
