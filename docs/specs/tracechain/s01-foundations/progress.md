@@ -5,10 +5,10 @@ Task start (UTC): 2026-12-23T21:14:05Z.
 
 | Subtask | Level | Status | Commit |
 | --- | --- | --- | --- |
-| ST1 - Workspace, package, tool settings, README | Simple | Done | - |
-| ST2 - docker compose PostgreSQL and .env.example | Simple | To do | - |
-| ST3 - Test database fixture and its failure modes | Critical | To do | - |
-| ST4 - Licence check | Standard | To do | - |
+| ST1 - Workspace, package, tool settings, README | Simple | Done | cdd5c48 |
+| ST2 - docker compose PostgreSQL and .env.example | Simple | Done | this commit |
+| ST3 - Test database fixture and its failure modes | Critical | In progress | - |
+| ST4 - Licence check | Standard | Done | c3558a9 |
 | ST5 - CI workflow and pin checks | Standard | To do | - |
 | S01-2 throwaway branch (orchestration) | - | To do | - |
 | Before the PR: slow tests, audit, licence check, code-reviewer, security-reviewer | - | To do | - |
