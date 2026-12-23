@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+# every uv command refuses an out-of-date lock, so no step after a failed sync can pass on a re-synced environment
+env:
+  UV_LOCKED: "1"
+
 jobs:
   lint:
     runs-on: ubuntu-26.04

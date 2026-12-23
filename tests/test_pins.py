@@ -502,6 +502,22 @@ def licence_step_problems(workflow: str) -> list[str]:
     return macos_job_problems(workflow)
 
 
+def uv_locked_problems(workflow: str) -> list[str]:
+    """The top-level env is exactly ``UV_LOCKED: "1"``, set nowhere else.
+
+    With it, every uv command refuses an out-of-date lock, so a step that runs after
+    a failed sync cannot pass on a re-synced environment. A second ``UV_LOCKED`` line,
+    under a job or a step, could switch it off.
+    """
+    problems = []
+    if _top_level_block(workflow, "env") != ['  UV_LOCKED: "1"']:
+        problems.append('the top-level env is not exactly UV_LOCKED: "1"')
+    mentions = [line for line in _code_lines(workflow) if "UV_LOCKED" in line]
+    if len(mentions) != 1:
+        problems.append(f"{len(mentions)} UV_LOCKED lines instead of 1")
+    return problems
+
+
 def jobs_without_timeout(workflow: str) -> list[str]:
     """Every job carries its own ``timeout-minutes``, at job level."""
     jobs, problems = _jobs(workflow)
@@ -641,6 +657,7 @@ def test_workflow_security_properties(path: Path) -> None:
     assert job_structure_problems(text) == []
     assert disabled_problems(text) == []
     assert matrix_problems(text) == []
+    assert uv_locked_problems(text) == []
 
 
 def test_ci_audit_is_hashed_and_audits_itself() -> None:
@@ -1168,3 +1185,32 @@ _LINUX_LICENCES = (
 )
 def test_a_removed_licence_check_is_reported(workflow: str) -> None:
     assert licence_step_problems(workflow) != []
+
+
+_UV_LOCKED = 'env:\n  UV_LOCKED: "1"\n'
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        _broken(_UV_LOCKED, ""),
+        _broken(_UV_LOCKED, 'env:\n  UV_LOCKED: "0"\n'),
+        _broken(_UV_LOCKED, "env:\n  UV_LOCKED: 0\n"),
+        _broken(_UV_LOCKED, "env:\n  UV_LOCKED: 1\n"),
+        _broken(_UV_LOCKED, 'env:\n  UV_LOCK: "1"\n'),
+        _broken(_UV_LOCKED, 'env:\n  uv_locked: "1"\n'),
+        _broken(_UV_LOCKED, _UV_LOCKED + '  UV_FROZEN: "1"\n'),
+        _broken(_UV_LOCKED, "").replace(
+            "  lint:\n    runs-on: ubuntu-26.04\n",
+            "  lint:\n    runs-on: ubuntu-26.04\n    "
+            + _UV_LOCKED.replace("\n  ", "\n      "),
+        ),
+        _broken(
+            "  lint:\n    runs-on: ubuntu-26.04\n",
+            '  lint:\n    runs-on: ubuntu-26.04\n    env:\n      UV_LOCKED: "0"\n',
+        ),
+        _broken(_SYNC, _SYNC + '        env:\n          UV_LOCKED: ""\n'),
+    ],
+)
+def test_a_missing_or_weakened_uv_locked_is_reported(workflow: str) -> None:
+    assert uv_locked_problems(workflow) != []
