@@ -1,0 +1,9 @@
+# Licence exceptions of scripts/check_licences.py.
+# No entry is added without Victor's approval. An entry covers one exact version and never
+# lifts a GPL or AGPL failure.
+
+[[exception]]
+name = "jalonia-tracechain"
+version = "0.0.0"
+licence = "none, all rights reserved (D09)"
+reason = "workspace package of this repository"

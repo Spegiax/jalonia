@@ -1,0 +1,295 @@
+"""TC-22: the licence check over fake distribution metadata."""
+
+from collections.abc import Sequence
+from importlib import metadata
+from pathlib import Path
+
+import check_licences
+import pytest
+
+OSI = "License :: OSI Approved :: "
+MIT_CLASSIFIER = OSI + "MIT License"
+GNU = OSI + "GNU "
+LESSER = GNU + "Lesser General Public License "
+
+
+def make_dist(
+    tmp_path: Path,
+    *,
+    name: str = "fake-pkg",
+    version: str = "1.0.0",
+    expression: str | None = None,
+    licence: str | None = None,
+    classifiers: Sequence[str] = (),
+) -> metadata.Distribution:
+    folder = tmp_path / f"{name}-{version}.dist-info"
+    folder.mkdir()
+    lines = ["Metadata-Version: 2.4", f"Name: {name}", f"Version: {version}"]
+    if expression is not None:
+        lines.append(f"License-Expression: {expression}")
+    if licence is not None:
+        lines.append("License: " + licence.replace("\n", "\n        "))
+    lines.extend(f"Classifier: {classifier}" for classifier in classifiers)
+    (folder / "METADATA").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return metadata.PathDistribution(folder)
+
+
+def exceptions_for(
+    name: str = "fake-pkg", version: str = "1.0.0"
+) -> dict[tuple[str, str], check_licences.LicenceException]:
+    entry = check_licences.LicenceException(name, version, "found by hand", "test")
+    return {(name, version): entry}
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"expression": "GPL-3.0-only"},
+        {"expression": "GPL-2.0-or-later"},
+        {"expression": "AGPL-3.0-only"},
+        {"expression": "gpl-3.0-only"},
+        {"expression": "GPL-2.0-only WITH Classpath-exception-2.0"},
+        {"expression": "MIT OR GPL-3.0-only"},
+        {"expression": "(MIT OR Apache-2.0) AND AGPL-3.0-or-later"},
+        {"expression": "LicenseRef-GPL"},
+        {"expression": "MIT", "licence": "GPL"},
+        {
+            "expression": "MIT",
+            "classifiers": [GNU + "General Public License v2 (GPLv2)"],
+        },
+        {"licence": "GPL"},
+        {"licence": "GPLv2+"},
+        {"licence": "GPLv3"},
+        {"licence": "GPL3"},
+        {"licence": "AGPL"},
+        {"licence": "AGPLv3"},
+        {"licence": "gpl-3.0"},
+        {"licence": "GNU GPL v3"},
+        {"licence": "GNU General Public License v3"},
+        {"licence": "GNU Affero General Public License"},
+        {"licence": "Dual licensed:\nGNU General\nPublic License"},
+        {"licence": "GPLv3", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "MIT", "classifiers": [GNU + "Affero General Public License v3"]},
+        {"classifiers": [GNU + "General Public License v3 (GPLv3)"]},
+        {"classifiers": [GNU + "General Public License v3 or later (GPLv3+)"]},
+        {"classifiers": [GNU + "Affero General Public License v3 or later (AGPLv3+)"]},
+        {"classifiers": [MIT_CLASSIFIER, GNU + "General Public License (GPL)"]},
+    ],
+)
+def test_gpl_and_agpl_fail_even_with_an_exception(
+    tmp_path: Path, fields: dict[str, object]
+) -> None:
+    dist = make_dist(tmp_path, **fields)  # type: ignore[arg-type]
+
+    result = check_licences.check_distribution(dist, exceptions_for())
+
+    assert not result.passed
+    assert result.verdict == "FAIL (GPL or AGPL)"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"expression": "MIT"},
+        {"expression": "Apache-2.0"},
+        {"expression": "BSD-2-Clause"},
+        {"expression": "BSD-3-Clause"},
+        {"expression": "ISC"},
+        {"expression": "PSF-2.0"},
+        {"expression": "MPL-2.0"},
+        {"expression": "LGPL-2.1-only"},
+        {"expression": "LGPL-2.1-or-later"},
+        {"expression": "LGPL-3.0-only"},
+        {"expression": "LGPL-3.0-or-later"},
+        {"expression": "Apache-2.0 OR BSD-2-Clause"},
+        {"expression": "MIT AND (Apache-2.0 OR LicenseRef-other)"},
+        {"expression": "MIT OR LicenseRef-other AND LicenseRef-more"},
+        {"licence": "MIT"},
+        {"licence": "  mit license  "},
+        {"licence": "Apache 2.0"},
+        {"licence": "Apache-2.0"},
+        {"licence": "Apache License 2.0"},
+        {"licence": "BSD-3-Clause"},
+        {"licence": "BSD 3-Clause"},
+        {"licence": "ISC"},
+        {"licence": "LGPL-3.0-only"},
+        {"licence": "LGPL", "classifiers": [LESSER + "v3 (LGPLv3)"]},
+        {"licence": "GNU LGPL", "classifiers": [MIT_CLASSIFIER]},
+        {
+            "licence": "GNU Lesser General Public License",
+            "classifiers": [MIT_CLASSIFIER],
+        },
+        {"licence": "see the LICENSE file", "classifiers": [MIT_CLASSIFIER]},
+        {"classifiers": [MIT_CLASSIFIER]},
+        {"classifiers": [OSI + "BSD License"]},
+        {"classifiers": [OSI + "Apache Software License"]},
+        {"classifiers": [OSI + "ISC License (ISCL)"]},
+        {"classifiers": [OSI + "Python Software Foundation License"]},
+        {"classifiers": [OSI + "Mozilla Public License 2.0 (MPL 2.0)"]},
+        {"classifiers": [LESSER + "v2 or later (LGPLv2+)"]},
+        {"classifiers": [LESSER + "v3 or later (LGPLv3+)"]},
+        {"classifiers": [MIT_CLASSIFIER, OSI + "Apache Software License"]},
+    ],
+)
+def test_allowed_licences_pass(tmp_path: Path, fields: dict[str, object]) -> None:
+    dist = make_dist(tmp_path, **fields)  # type: ignore[arg-type]
+
+    result = check_licences.check_distribution(dist, {})
+
+    assert result.passed
+    assert result.verdict == "PASS"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"licence": ""},
+        {"licence": "LGPL"},
+        {"licence": "Proprietary"},
+        {"licence": "MIT OR Apache-2.0"},
+        {"expression": ""},
+        {"expression": "Zlib"},
+        {"expression": "LicenseRef-custom", "classifiers": [MIT_CLASSIFIER]},
+        {"expression": "LicenseRef-custom", "licence": "MIT"},
+        {"expression": "Apache-2.0 WITH LLVM-exception"},
+        {"expression": "MIT AND Zlib"},
+        {"expression": "Zlib AND MIT OR Zlib"},
+        {"expression": "MIT OR"},
+        {"expression": "MIT Apache-2.0"},
+        {"expression": "(MIT"},
+        {"expression": "MIT)"},
+        {"expression": "(" * 5000 + "MIT" + ")" * 5000},
+        {"classifiers": ["License :: Other/Proprietary License"]},
+        {"classifiers": ["License :: OSI Approved"]},
+        {"classifiers": [MIT_CLASSIFIER, "License :: Other/Proprietary License"]},
+    ],
+)
+def test_missing_or_unknown_licence_fails(
+    tmp_path: Path, fields: dict[str, object]
+) -> None:
+    dist = make_dist(tmp_path, **fields)  # type: ignore[arg-type]
+
+    result = check_licences.check_distribution(dist, {})
+
+    assert not result.passed
+    assert result.verdict == "FAIL (no allowed licence)"
+
+
+@pytest.mark.parametrize(
+    "fields", [{}, {"licence": "Proprietary"}, {"expression": "Zlib"}]
+)
+def test_exception_covers_one_exact_version(
+    tmp_path: Path, fields: dict[str, object]
+) -> None:
+    dist = make_dist(tmp_path, name="Fake_Pkg", **fields)  # type: ignore[arg-type]
+
+    assert not check_licences.check_distribution(dist, {}).passed
+    covered = check_licences.check_distribution(dist, exceptions_for())
+    assert covered.passed
+    assert covered.verdict == "PASS (exception: found by hand)"
+    assert not check_licences.check_distribution(
+        dist, exceptions_for(version="1.0.1")
+    ).passed
+
+
+def test_distribution_without_metadata_fails(tmp_path: Path) -> None:
+    folder = tmp_path / "empty-1.0.0.dist-info"
+    folder.mkdir()
+
+    result = check_licences.check_distribution(metadata.PathDistribution(folder), {})
+
+    assert not result.passed
+
+
+def test_metadata_cannot_forge_output_lines(tmp_path: Path) -> None:
+    dist = make_dist(tmp_path, licence="first\n::error::forged " + "x" * 500)
+
+    result = check_licences.check_distribution(dist, {})
+
+    assert "\n" not in result.licence
+    assert len(result.licence) < 120
+
+
+ENTRY = (
+    '[[exception]]\nname = "Fake.Pkg"\nversion = "1.0.0"\n'
+    'licence = "none"\nreason = "test"\n'
+)
+
+
+def write(tmp_path: Path, content: str) -> Path:
+    path = tmp_path / "exceptions.toml"
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def test_run_prints_each_distribution_and_the_verdict(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    good = make_dist(tmp_path, name="good", expression="MIT")
+    listed = make_dist(tmp_path)
+
+    status = check_licences.run([good, listed], write(tmp_path, ENTRY))
+
+    assert status == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "fake-pkg 1.0.0 | (none) | PASS (exception: none)",
+        "good 1.0.0 | MIT | PASS",
+        "Licence check passed: 2 distributions",
+    ]
+
+
+def test_run_exits_1_on_a_failure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dists = [make_dist(tmp_path, name="good", expression="MIT"), make_dist(tmp_path)]
+
+    assert check_licences.run(dists, write(tmp_path, "")) == 1
+    assert "Licence check FAILED: 1 of 2 distributions" in capsys.readouterr().out
+
+
+def test_run_fails_when_nothing_is_installed(tmp_path: Path) -> None:
+    assert check_licences.run([], write(tmp_path, "")) == 1
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "not toml [",
+        'other = "key"\n',
+        'exception = "not a list"\n',
+        'exception = ["not a table"]\n',
+        ENTRY.replace('reason = "test"\n', ""),
+        ENTRY + 'extra = "key"\n',
+        ENTRY.replace('"test"', '""'),
+        ENTRY.replace('"1.0.0"', "1"),
+        ENTRY + ENTRY.replace("Fake.Pkg", "fake-pkg"),
+    ],
+)
+def test_malformed_exceptions_file_exits_2(
+    tmp_path: Path, content: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    good = make_dist(tmp_path, expression="MIT")
+
+    assert check_licences.run([good], write(tmp_path, content)) == 2
+    assert "could not run" in capsys.readouterr().err
+
+
+def test_missing_exceptions_file_exits_2(tmp_path: Path) -> None:
+    assert check_licences.run([], tmp_path / "absent.toml") == 2
+
+
+def test_main_rejects_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("sys.argv", ["check_licences.py", "--allow-all"])
+
+    assert check_licences.main() == 2
+
+
+def test_repository_exceptions_file_holds_the_v1_entry_only() -> None:
+    exceptions = check_licences.load_exceptions(check_licences.EXCEPTIONS_PATH)
+
+    assert list(exceptions) == [("jalonia-tracechain", "0.0.0")]
+    assert (
+        exceptions["jalonia-tracechain", "0.0.0"].licence
+        == "none, all rights reserved (D09)"
+    )
