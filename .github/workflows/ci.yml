@@ -162,7 +162,13 @@ jobs:
           version: "0.13.17"
           enable-cache: false
       - run: uv sync --locked
-      - run: uv export --locked --all-groups --no-emit-workspace --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"
+      - name: Export the locked runtime and development dependencies
+        shell: bash
+        run: |
+          uv export --locked --all-groups --no-emit-workspace --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"
+          # pip-audit passes on an empty file: the export must hold a runtime and a development dependency.
+          grep -E '^psycopg==' "$RUNNER_TEMP/requirements.txt"
+          grep -E '^pytest==' "$RUNNER_TEMP/requirements.txt"
       # pip-audit and all its dependencies come from a hashed requirements file, in a throwaway environment.
       - run: uv venv --no-config --python 3.14.11 "$RUNNER_TEMP/audit-venv"
       - run: 'uv pip install --no-config --require-hashes --no-deps --only-binary :all: --python "$RUNNER_TEMP/audit-venv" -r .github/requirements/pip-audit.txt'

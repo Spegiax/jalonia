@@ -94,12 +94,14 @@ tests/                          repository tests (licence check, pins)
 - `uv lock`, then `uv sync --locked`.
 - `README.md`: what the project is (two sentences from CLAUDE.md), then "Personal project. All rights reserved. Work in progress, not production-ready." (D09). No French README in s01: documentation is s05.
 - Proves: S01-4, S01-1 (local part).
+- How a bug would show: `uv sync --locked` or one of the CLAUDE.md commands fails; a missing `slow` test makes the slow job exit 5 (failure); a stray `jalonia/__init__.py` fails `test_jalonia_is_a_namespace_package`. Silent-pass risk: pytest settings that skip or deselect tests; guarded by `--strict-markers`, `--strict-config` and exit code 5 kept as a failure.
 
 ### ST2 - docker compose PostgreSQL and .env.example (Simple, impl-simple)
 
 - `deploy/docker-compose.yml`: one service `postgres`, image as pinned above, `POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}`, `POSTGRES_DB: tracechain_test`, port `127.0.0.1:5432:5432`, `pg_isready` healthcheck, no volume (test data only), no tracechain role (s03).
 - `deploy/.env.example`: `POSTGRES_PASSWORD=change-me` and `TRACECHAIN_TEST_DSN=postgresql://postgres:change-me@127.0.0.1:5432/tracechain_test`, each with a comment; placeholders only. Comment: pytest reads `TRACECHAIN_TEST_DSN` from the environment (no dotenv dependency), for example `set -a; . deploy/.env; set +a`.
 - Proves: S01-5 (by hand here, automated in CI by ST5).
+- How a bug would show: the `compose-config` CI job fails (password not required, or a host IP other than 127.0.0.1); `tests/test_pins.py` fails if the image reference differs from CI or has no digest.
 
 ### ST3 - Test database fixture and its failure modes (Critical, impl-critique)
 
@@ -111,6 +113,7 @@ Critical because it handles a connection string that carries a password (rule 7)
 - `test_db_connect.py` (marked `db`): `SELECT 1` returns 1.
 - `test_db_fixture_failures.py` (not marked `db`, runs on both platforms, uses the built-in `pytester` plugin in a subprocess): the inner run loads the real `conftest.py` (copied into the pytester folder), never a rewrite of the fixtures; `TRACECHAIN_TEST_DSN` is removed from the subprocess environment (it is set in `tests-linux`). With the variable unset (or empty, or blank), the inner `db` test ends as exactly errors == 1, passed == 0, skipped == 0, failed == 0, exit code non-zero (a fixture failure is a setup error; "1 error" accepted by Victor on 2026-12-23); with a DSN pointing to `127.0.0.1:1` and a sentinel password `sentinel-not-a-secret`, same exact outcome, and neither the sentinel nor the DSN appears in the output. Malformed DSNs carrying the sentinel (unterminated quoted value, missing "=", invalid percent-encoding, non-numeric port; Victor, 2026-12-23): same exact outcome, and neither the sentinel, nor the DSN, nor any fragment of it longer than `host` appears in the output, also under `-vv -l --tb=long`.
 - Proves: S01-3.
+- How a bug would show: a `db` test that skips, passes without a database, or prints the DSN is caught by `test_db_fixture_failures.py`, whose inner runs assert exact outcomes and search the output for the sentinel, the DSN and any fragment of it; each guard was checked by mutation. Silent-pass risk: a fixture that skips instead of failing, or a test missing the `db` marker; both are tested.
 
 ### ST4 - Licence check (Standard, impl-standard; then reviewed and fixed by impl-critique)
 
@@ -134,8 +137,12 @@ Written by impl-standard (c3558a9), at the level the CLAUDE.md table then gave t
 - Output: one line per distribution (name, version, licence, verdict), then the overall verdict. Exit 0 pass, 1 at least one failure, 2 unreadable exceptions file.
 - `tests/test_check_licences.py` with fake `PathDistribution`s over `tmp_path` dist-info folders: GPL and AGPL in each of the three sources fail; free-text `GPL`, `GPLv3`, `GNU GPL v3` in `License` fail, even with an MIT classifier; `GPL-2.0-only WITH Classpath-exception-2.0` fails as GPL; `MIT OR GPL-3.0-only` fails; a GPL distribution listed in the exceptions file still fails; an unknown `License-Expression` with an MIT classifier fails; `LGPL` free text is not taken for GPL; LGPL-3.0-only, MIT, Apache-2.0, BSD-3-Clause pass (each source); missing licence fails; unknown licence fails, then passes with an exception entry, then fails again when the version differs; malformed exceptions file exits 2.
 - Proves: TC-22 (unit part; the real run is in ST5).
+- Added on 2026-12-24 (I2, Victor): `License` free text also recognises 8 exact LGPL strings that give the version and "only" or "or later" (`LGPLv2.1`, `LGPLv2.1+`, `LGPLv3`, `LGPLv3+`, and "GNU Lesser General Public License" v2.1, v2.1 or later, v3, v3 or later); "LGPL", "GNU LGPL" and the name without a version stay unrecognised. GPL lookalikes of these strings still fail as GPL.
+- How a bug would show: `tests/test_check_licences.py` feeds fake distributions for every rule (GPL in each source, lookalikes, collapsed forms, unknown identifiers, exceptions); each rule was checked by mutation. Silent-pass risk, the main one of s01: a GPL or unknown licence reported as PASS. Mitigated by deny by default (anything unrecognised fails) and by exceptions that never lift GPL or AGPL.
 
-### ST5 - CI workflow and pin checks (Standard, impl-standard)
+### ST5 - CI workflow and pin checks (Standard, impl-standard; reviewed at the Critical level by impl-critique, 2026-12-24)
+
+On 2026-12-24 Victor applied the CLAUDE.md level rule to s01: a bug in the workflow or in `tests/test_pins.py` could let a check pass silently, so impl-critique reviewed ST5 and commit b1c8239, and wrote the later changes to them (single macOS job, workflow-weakening checks).
 
 `.github/workflows/ci.yml`:
 
@@ -148,7 +155,9 @@ Written by impl-standard (c3558a9), at the level the CLAUDE.md table then gave t
 - `compose-config` (Linux): `docker compose -f deploy/docker-compose.yml config` without `POSTGRES_PASSWORD` must fail (the step asserts the non-zero exit); with a dummy value, the output must hold `host_ip: 127.0.0.1` for the published port and no other host IP.
 - No `|| true`, no `continue-on-error`, nothing that turns a failure or pytest exit code 5 into success.
 - `tests/test_pins.py` (plain text parsing, no YAML dependency): every `uses:` is a 40-hex SHA followed by a version comment; the uv version in `setup-uv` equals `required-version`; the PostgreSQL image reference in compose equals the one in the workflow and carries a digest. Added on 2026-12-23 (security review MIN-4, Victor): triggers exactly pull_request and push on develop, no `pull_request_target`, `workflow_dispatch` or `workflow_run`; a single top-level `permissions: contents: read`; `persist-credentials: false` on every checkout and `enable-cache: false` on every setup-uv; no `continue-on-error`, `|| true` or `|| :`; `timeout-minutes` on every job; every requirement of `.github/requirements/pip-audit.txt` pinned with `==` and a sha256 hash. Each check has negative tests on broken copies.
+- Added on 2026-12-24 (Critical review of ST5, impl-critique): every `image:` line in the workflow and compose has the exact form `image: <ref>`; `persist-credentials`, `enable-cache` and the uv `version` are read only as direct children of `with:`; only `shell: bash` is accepted and `defaults:` is refused; `uses:` names come from an exact allow-list (`actions/checkout`, `astral-sh/setup-uv`), so a new action means editing the test (D64); every job starts with checkout, setup-uv, then exactly `uv sync --locked` (optionally `--all-groups`) with no other key, and every multi-line script declares `shell: bash`; a job defined twice is refused; every file under `.github/workflows` is checked. The audit export is followed by checks that it holds `psycopg` and `pytest`, since pip-audit passes on an empty file.
 - Proves: S01-1 (CI part), S01-5 (automated), TC-22 (real run), the CI rules of the spec.
+- How a bug would show: `tests/test_pins.py` fails when a pin, a trigger, a permission, an input, a timeout, a required check or a hash is missing or weakened, each property with negative tests on broken copies; the S01-2 throwaway runs show each check failing in its own step. Silent-pass risk: a job or step that cannot fail, or a pin test that matches nothing; test_pins.py fails on a missing match rather than passing.
 
 ## Order
 

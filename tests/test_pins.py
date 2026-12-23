@@ -22,9 +22,15 @@ _PINNED_USES = re.compile(
     r"^\s*(?:- )?uses: [\w.-]+(?:/[\w.-]+)+@[0-9a-f]{40} +# v\d+(?:\.\d+)*$"
 )
 _USES = re.compile(r"\buses[\"']?\s*:")
-_IMAGE = re.compile(r"^\s*image:\s*(\S+)\s*$", re.MULTILINE)
+_ACTION = re.compile(r"^\s*(?:- )?uses: ([^@\s]+)@")
+# Case-sensitive on purpose: GitHub resolves "Actions/Checkout" to the same action,
+# and the input checks below look for these exact names.
+_ALLOWED_ACTIONS = {"actions/checkout", "astral-sh/setup-uv"}
+_IMAGE_KEY = re.compile(r"\bimage[\"']?\s*:")
+_IMAGE = re.compile(r"^\s*image: (\S+)$")
 _DIGEST = re.compile(r"^postgres:\d+\.\d+-[a-z]+@sha256:[0-9a-f]{64}$")
-_UV_VERSION = re.compile(r'^\s*version: "([^"]*)"\s*$')
+_UV_VERSION = re.compile(r'^\s*version: "([^"]*)"$')
+_VERSION_KEY = re.compile(r"^\s*[\"']?version[\"']?\s*:")
 
 
 def _code_lines(text: str) -> list[str]:
@@ -40,30 +46,77 @@ def unpinned_uses(workflow: str) -> list[str]:
     ]
 
 
-def setup_uv_versions(workflow: str) -> list[str | None]:
-    """The ``version`` input of each setup-uv step, None when the step has none."""
-    lines = _code_lines(workflow)
-    versions: list[str | None] = []
-    for position, line in enumerate(lines):
-        if "uses: astral-sh/setup-uv@" not in line:
+def unknown_actions(workflow: str) -> list[str]:
+    """Every ``uses`` whose action is not one of the reviewed ones, spelled exactly."""
+    problems = []
+    for line in _code_lines(workflow):
+        if not _USES.search(line):
             continue
-        column = line.index("uses:")
+        found = _ACTION.match(line)
+        if not found or found.group(1) not in _ALLOWED_ACTIONS:
+            problems.append(line.strip())
+    return problems
+
+
+def _with_children(block: list[str]) -> list[str]:
+    """The direct children of the ``with:`` of a step block, stripped."""
+    column = block[0].index("uses:")
+    children: list[str] = []
+    inside = False
+    level: int | None = None
+    for line in block[1:]:
+        if not line.strip():
+            continue
+        if _indent(line) == column:
+            inside = line.strip() == "with:"
+            level = None
+            continue
+        if inside:
+            level = _indent(line) if level is None else level
+            if _indent(line) == level:
+                children.append(line.strip())
+    return children
+
+
+def setup_uv_versions(workflow: str) -> list[str | None]:
+    """The ``version`` input of each setup-uv step, None when it is not exactly one.
+
+    The version must be a direct input under ``with:``: a ``version`` key anywhere
+    else in the step (``env:`` for example) makes it None, not a second answer.
+    """
+    versions: list[str | None] = []
+    for block in _step_blocks(workflow, "astral-sh/setup-uv"):
+        mentions = [line for line in block[1:] if _VERSION_KEY.match(line)]
         version = None
-        for following in lines[position + 1 :]:
-            if following.strip() and len(following) - len(following.lstrip()) < column:
-                break
-            if found := _UV_VERSION.match(following):
-                version = found.group(1)
+        found = _UV_VERSION.match(mentions[0]) if len(mentions) == 1 else None
+        if found and mentions[0].strip() in _with_children(block):
+            version = found.group(1)
         versions.append(version)
     return versions
 
 
+def _images(text: str) -> tuple[list[str], list[str]]:
+    """The image references, and every ``image`` key line not in the exact form."""
+    references: list[str] = []
+    malformed: list[str] = []
+    for line in _code_lines(text):
+        if not _IMAGE_KEY.search(line):
+            continue
+        if found := _IMAGE.match(line):
+            references.append(found.group(1))
+        else:
+            malformed.append(line.strip())
+    return references, malformed
+
+
 def image_problems(compose: str, workflow: str) -> list[str]:
     """Compose holds one digest-pinned image and the workflow services use it."""
-    reference = _IMAGE.findall(compose)
-    services = _IMAGE.findall(workflow)
-    if len(reference) != 1 or not _DIGEST.match(reference[0]):
+    reference, compose_malformed = _images(compose)
+    services, workflow_malformed = _images(workflow)
+    if compose_malformed or len(reference) != 1 or not _DIGEST.match(reference[0]):
         return ["compose must hold one PostgreSQL image pinned by tag and digest"]
+    if workflow_malformed:
+        return workflow_malformed
     if not services:
         return ["the workflow holds no PostgreSQL image"]
     return [image for image in services if image != reference[0]]
@@ -146,40 +199,185 @@ def _step_blocks(workflow: str, action: str) -> list[list[str]]:
 
 
 def steps_missing_input(workflow: str, action: str, setting: str) -> int:
-    """How many steps using ``action`` lack the exact input line ``setting``."""
+    """How many steps using ``action`` lack the exact input ``setting`` under ``with:``.
+
+    A step also counts when its key appears anywhere else in the step with another
+    value (``env:`` for example), so a second spelling cannot hide a weak one.
+    """
+    key = setting.split(":")[0]
     return sum(
         1
         for block in _step_blocks(workflow, action)
-        if not any(line.strip() == setting for line in block)
+        if setting not in _with_children(block)
+        or any(key in line and line.strip() != setting for line in block[1:])
     )
 
 
+_SHELL_KEY = re.compile(r"\b(?:shell|defaults)[\"']?\s*:")
+
+
 def shell_problems(workflow: str) -> list[str]:
-    """No continue-on-error, no ``|| true`` and no ``|| :``."""
+    """No continue-on-error, no ``|| true``, no ``|| :``, no shell but plain bash.
+
+    ``shell: bash`` runs ``bash -eo pipefail``; a custom template such as
+    ``bash {0}`` or another shell would let a failing command inside a script pass.
+    ``defaults:`` is refused so that the shell of a step is always written on it.
+    """
     return [
         line.strip()
         for line in _code_lines(workflow)
-        if "continue-on-error" in line or _OR_TRUE.search(line)
+        if "continue-on-error" in line
+        or _OR_TRUE.search(line)
+        or (_SHELL_KEY.search(line) and line.strip() != "shell: bash")
     ]
 
 
-def jobs_without_timeout(workflow: str) -> list[str]:
-    """Every job carries its own ``timeout-minutes``, at job level."""
+def _jobs(workflow: str) -> tuple[dict[str, list[str]], list[str]]:
+    """The body lines of each job, and the problems that prevent reading them."""
     block = _top_level_block(workflow, "jobs")
     if not block:
-        return ["no jobs block"]
+        return {}, ["no jobs block"]
     job_indent = _indent(block[0])
     jobs: dict[str, list[str]] = {}
     current: list[str] = []
     for line in block:
         if _indent(line) < job_indent:
-            return [f"unexpected indentation: {line.strip()}"]
+            return {}, [f"unexpected indentation: {line.strip()}"]
         if _indent(line) == job_indent:
             if not _JOB_KEY.match(line):
-                return [f"unexpected job line: {line.strip()}"]
-            current = jobs.setdefault(line.strip().removesuffix(":"), [])
+                return {}, [f"unexpected job line: {line.strip()}"]
+            name = line.strip().removesuffix(":")
+            if name in jobs:
+                return {}, [f"job {name} is defined twice"]
+            current = jobs.setdefault(name, [])
             continue
         current.append(line)
+    return jobs, []
+
+
+_STEP_KEY = re.compile(r"^([a-z][a-z-]*):(?: (.*))?$")
+
+
+def _job_steps(body: list[str]) -> list[dict[str, list[str]]] | None:
+    """Each step of a job body as {key: lines}; None for any form not understood.
+
+    The first line of each key holds its inline value; the following lines are its
+    nested content. Quoted keys, flow mappings and duplicate keys are not understood.
+    """
+    if not body:
+        return None
+    level = _indent(body[0])
+    starts = [
+        i
+        for i, line in enumerate(body)
+        if _indent(line) == level and line.strip() == "steps:"
+    ]
+    if len(starts) != 1:
+        return None
+    steps: list[dict[str, list[str]]] = []
+    item = -1
+    key = ""
+    for line in body[starts[0] + 1 :]:
+        if _indent(line) <= level:
+            break
+        if item < 0:
+            item = _indent(line)
+        text = line.strip()
+        if _indent(line) == item:
+            if not text.startswith("- "):
+                return None
+            steps.append({})
+            text = text.removeprefix("- ")
+        elif _indent(line) != item + 2:
+            if not steps or not key or _indent(line) < item + 2:
+                return None
+            steps[-1][key].append(text)
+            continue
+        found = _STEP_KEY.match(text)
+        if not steps or not found or found.group(1) in steps[-1]:
+            return None
+        key = found.group(1)
+        steps[-1][key] = [found.group(2) or ""]
+    return steps or None
+
+
+_SYNC_STEPS = (
+    {"run": ["uv sync --locked"]},
+    {"run": ["uv sync --locked --all-groups"]},
+)
+
+
+def job_structure_problems(workflow: str) -> list[str]:
+    """Every job: checkout, setup-uv, then ``uv sync --locked`` with nothing else.
+
+    The sync step has no ``if`` and no other key, so a stale lock always fails the
+    job. Checkout and setup-uv appear once per job. A script of several lines
+    declares ``shell: bash``, so a failing command in the middle of it fails.
+    """
+    jobs, problems = _jobs(workflow)
+    if problems:
+        return problems
+    for name, body in jobs.items():
+        steps = _job_steps(body)
+        if steps is None or len(steps) < 3:
+            problems.append(f"{name}: steps not understood")
+            continue
+        uses = [step["uses"][0] for step in steps if "uses" in step]
+        if len(uses) != 2:
+            problems.append(
+                f"{name}: {len(uses)} actions instead of checkout and setup-uv"
+            )
+        if not steps[0].get("uses", [""])[0].startswith("actions/checkout@"):
+            problems.append(f"{name}: the first step is not actions/checkout")
+        if not steps[1].get("uses", [""])[0].startswith("astral-sh/setup-uv@"):
+            problems.append(f"{name}: the second step is not astral-sh/setup-uv")
+        if steps[2] not in _SYNC_STEPS:
+            problems.append(f"{name}: the third step is not a bare uv sync --locked")
+        for step in steps:
+            script = step.get("run", [""])
+            if script[0][:1] in {"|", ">"} and step.get("shell") != ["bash"]:
+                problems.append(
+                    f"{name}: a script of several lines without shell: bash"
+                )
+    return problems
+
+
+_EXPORT = (
+    "uv export --locked --all-groups --no-emit-workspace --format requirements-txt"
+    ' -o "$RUNNER_TEMP/requirements.txt"'
+)
+_EXPORT_GUARDS = [
+    "grep -E '^psycopg==' \"$RUNNER_TEMP/requirements.txt\"",
+    "grep -E '^pytest==' \"$RUNNER_TEMP/requirements.txt\"",
+]
+
+
+def audit_export_problems(workflow: str) -> list[str]:
+    """The audit export is followed, in the same bash step, by its non-empty guards.
+
+    pip-audit reports no vulnerability on an empty requirements file, so the audit
+    would pass on nothing if the export lost the runtime or the development set.
+    """
+    jobs, problems = _jobs(workflow)
+    steps = _job_steps(jobs.get("audit", [])) if not problems else None
+    if steps is None:
+        return problems or ["audit: steps not understood"]
+    exports = [step for step in steps if _EXPORT in step.get("run", [])]
+    if len(exports) != 1:
+        return [f"audit: {len(exports)} export steps instead of 1"]
+    step = exports[0]
+    if step["run"][0] != "|" or step.get("shell") != ["bash"] or "if" in step:
+        return ["audit: the export is not an unconditional bash script"]
+    if step["run"][1:] != [_EXPORT, *_EXPORT_GUARDS]:
+        return ["audit: the export is not followed by its guards alone"]
+    return []
+
+
+def jobs_without_timeout(workflow: str) -> list[str]:
+    """Every job carries its own ``timeout-minutes``, at job level."""
+    jobs, problems = _jobs(workflow)
+    if problems:
+        return problems
     missing = []
     for name, body in jobs.items():
         level = _indent(body[0]) if body else -1
@@ -310,6 +508,20 @@ def test_workflow_security_properties(path: Path) -> None:
     assert steps_missing_input(text, SETUP_UV, "enable-cache: false") == 0
     assert shell_problems(text) == []
     assert jobs_without_timeout(text) == []
+    assert unknown_actions(text) == []
+    assert job_structure_problems(text) == []
+
+
+def test_ci_audit_never_runs_on_an_empty_export() -> None:
+    assert audit_export_problems(CI.read_text(encoding="utf-8")) == []
+
+
+def test_every_workflow_file_is_checked() -> None:
+    # A file the checks above do not read must not be one GitHub could run.
+    entries = sorted((ROOT / ".github" / "workflows").iterdir())
+    assert entries
+    assert [entry for entry in entries if entry not in WORKFLOWS] == []
+    assert all(entry.is_file() for entry in entries)
 
 
 def test_every_audit_requirement_is_hashed() -> None:
@@ -469,3 +681,194 @@ assert _URLLIB3 is not None
 )
 def test_an_unhashed_audit_requirement_is_reported(requirements: str) -> None:
     assert unhashed_requirements(requirements) != []
+
+
+# Added by the critical review of ST5 (level rule, 2026-12-24): each case below
+# passed the previous checks while weakening the workflow.
+
+_CHECKOUT_LINE = re.search(
+    r"^      - uses: actions/checkout@[0-9a-f]{40} +# v[\d.]+\n",
+    CI.read_text(encoding="utf-8"),
+    re.MULTILINE,
+)
+assert _CHECKOUT_LINE is not None
+_REFERENCE = _images(COMPOSE.read_text(encoding="utf-8"))[0][0]
+_SYNC = "      - run: uv sync --locked\n"
+_RUFF = "      - run: uv run ruff check .\n"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"      - uses: Actions/Checkout@{SHA} # v7.0.1",
+        f"      - uses: actions/cache@{SHA} # v4.0.0",
+        f"      - uses: actions/checkout/sub@{SHA} # v7.0.1",
+        "      - uses: ./.github/actions/local",
+        f"      - uses: docker://alpine@sha256:{'c' * 64}",
+    ],
+)
+def test_an_unreviewed_action_is_reported(line: str) -> None:
+    assert unknown_actions(line) == [line.strip()]
+
+
+def test_a_reviewed_action_is_accepted() -> None:
+    assert unknown_actions(f"      - uses: astral-sh/setup-uv@{SHA} # v1\n") == []
+
+
+@pytest.mark.parametrize(
+    "inputs",
+    [
+        '          version: "0.0.1"\n        env:\n          version: "0.13.17"\n',
+        '          enable-cache: false\n        env:\n          version: "0.13.17"\n',
+        '          version: "0.13.17"\n          version: "0.0.1"\n',
+        '          version: "0.13.17"  # pinned\n',
+        '          version: "0.13.17"\n        env:\n          version: "0.13.17"\n',
+    ],
+)
+def test_a_uv_version_outside_with_or_doubled_is_none(inputs: str) -> None:
+    step = f"      - uses: astral-sh/setup-uv@{SHA} # v1\n        with:\n{inputs}"
+    assert setup_uv_versions(step) == [None]
+
+
+def test_a_uv_version_hidden_in_env_is_reported_in_ci() -> None:
+    workflow = _broken(
+        '          version: "0.13.17"\n',
+        '          version: "0.1.0"\n        env:\n          version: "0.13.17"\n',
+    )
+    assert None in setup_uv_versions(workflow)
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        _broken(f"image: {_REFERENCE}\n", "image: postgres:latest  # see compose\n"),
+        _broken(f"image: {_REFERENCE}\n", '"image": postgres:latest\n'),
+        _broken(f"image: {_REFERENCE}\n", "image:  postgres:latest\n"),
+        _broken(f"image: {_REFERENCE}\n", f"image: {_REFERENCE} # pinned\n"),
+    ],
+)
+def test_an_image_in_another_form_is_reported(workflow: str) -> None:
+    compose = COMPOSE.read_text(encoding="utf-8")
+    assert image_problems(compose, workflow) != []
+
+
+def test_a_compose_image_in_another_form_is_reported() -> None:
+    compose = f"image: {_REFERENCE}\nimage: postgres:latest # other\n"
+    assert image_problems(compose, f"image: {_REFERENCE}\n") != []
+
+
+@pytest.mark.parametrize(
+    ("workflow", "action", "setting"),
+    [
+        (
+            _broken(
+                "          persist-credentials: false\n",
+                "          persist-credentials: true\n"
+                "        env:\n          persist-credentials: false\n",
+            ),
+            CHECKOUT,
+            "persist-credentials: false",
+        ),
+        (
+            _broken(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n"
+                "          persist-credentials: true\n",
+            ),
+            CHECKOUT,
+            "persist-credentials: false",
+        ),
+        (
+            _broken(
+                "        with:\n          persist-credentials: false\n",
+                "        env:\n          persist-credentials: false\n",
+            ),
+            CHECKOUT,
+            "persist-credentials: false",
+        ),
+        (
+            _broken(
+                "          enable-cache: false\n",
+                "          enable-cache: true\n"
+                "        env:\n          enable-cache: false\n",
+            ),
+            SETUP_UV,
+            "enable-cache: false",
+        ),
+    ],
+)
+def test_a_safe_input_outside_with_is_reported(
+    workflow: str, action: str, setting: str
+) -> None:
+    assert steps_missing_input(workflow, action, setting) == 1
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        _broken("        shell: bash\n", "        shell: bash {0}\n"),
+        _broken("        shell: bash\n", "        shell: sh\n"),
+        _broken("        shell: bash\n", "        shell: python\n"),
+        _broken("        shell: bash\n", "        shell: 'bash'\n"),
+        _broken("permissions:\n", "defaults:\n  run:\n    shell: bash\npermissions:\n"),
+    ],
+)
+def test_a_shell_that_hides_a_failure_is_reported(workflow: str) -> None:
+    assert shell_problems(workflow) != []
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        _broken(_SYNC, ""),
+        _broken(_SYNC, "      - run: uv sync\n"),
+        _broken(_SYNC, "      - run: uv sync --frozen\n"),
+        _broken(_SYNC, "      - run: uv sync --locked || true\n"),
+        _broken(_SYNC, _SYNC + "        if: false\n"),
+        _broken(_SYNC, _SYNC + "        if: ${{ !cancelled() }}\n"),
+        _broken(_SYNC, _SYNC + "        env:\n          UV_FROZEN: 1\n"),
+        _broken(_CHECKOUT_LINE.group(0), ""),
+        _broken(_RUFF, _CHECKOUT_LINE.group(0) + _RUFF),
+        _broken(_RUFF, f"      - uses: actions/checkout@{SHA} # v1\n" + _RUFF),
+        _broken("        shell: bash\n        run: |\n", "        run: |\n"),
+        _broken(_RUFF, "      - {run: uv run ruff check .}\n"),
+        _broken(_RUFF, '      - "run": uv run ruff check .\n'),
+        _broken(_RUFF, "      - run: uv run ruff check .\n        run: true\n"),
+        _broken("    steps:\n", "    stages:\n"),
+        _broken("    steps:\n", "    steps: []\n"),
+    ],
+)
+def test_a_job_that_skips_or_weakens_the_locked_sync_is_reported(
+    workflow: str,
+) -> None:
+    assert job_structure_problems(workflow) != []
+
+
+_EXPORT_STEP = "      - name: Export the locked runtime and development dependencies\n"
+_PYTEST_GUARD = "          grep -E '^pytest==' \"$RUNNER_TEMP/requirements.txt\"\n"
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        _broken(_PYTEST_GUARD, ""),
+        _broken(_PYTEST_GUARD, _PYTEST_GUARD.rstrip("\n") + " || true\n"),
+        _broken(
+            _PYTEST_GUARD,
+            _PYTEST_GUARD + '          rm "$RUNNER_TEMP/requirements.txt"\n',
+        ),
+        _broken(_EXPORT_STEP, _EXPORT_STEP + "        if: ${{ !cancelled() }}\n"),
+        _broken(
+            "        shell: bash\n        run: |\n          uv export",
+            "        run: |\n          uv export",
+        ),
+        _broken("uv export --locked --all-groups", "uv export --locked"),
+        _broken("  audit:\n", "  dependency-audit:\n"),
+    ],
+)
+def test_an_audit_that_could_run_on_nothing_is_reported(workflow: str) -> None:
+    assert audit_export_problems(workflow) != []
+
+
+def test_a_job_defined_twice_is_reported() -> None:
+    assert jobs_without_timeout(_broken("  format:\n", "  lint:\n")) != []
