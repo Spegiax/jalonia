@@ -74,6 +74,19 @@ def exceptions_for(
         {"classifiers": [GNU + "General Public License v3 or later (GPLv3+)"]},
         {"classifiers": [GNU + "Affero General Public License v3 or later (AGPLv3+)"]},
         {"classifiers": [MIT_CLASSIFIER, GNU + "General Public License (GPL)"]},
+        # Review of ST4: lookalike or invisible characters cannot hide GPL.
+        {"expression": "G\u200bPL-3.0-only"},
+        {"expression": "\uff27\uff30\uff2c-3.0-only"},
+        {
+            "licence": "GNU\u2060 General Public License",
+            "classifiers": [MIT_CLASSIFIER],
+        },
+        # Review of ST4: a licence classifier with another spelling is still searched.
+        {
+            "expression": "MIT",
+            "classifiers": ["license :: OSI Approved :: GNU General Public License"],
+        },
+        {"expression": "MIT", "classifiers": ["License::GPL"]},
     ],
 )
 def test_gpl_and_agpl_fail_even_with_an_exception(
@@ -163,6 +176,12 @@ def test_allowed_licences_pass(tmp_path: Path, fields: dict[str, object]) -> Non
         {"classifiers": ["License :: Other/Proprietary License"]},
         {"classifiers": ["License :: OSI Approved"]},
         {"classifiers": [MIT_CLASSIFIER, "License :: Other/Proprietary License"]},
+        # Review of ST4: non-ASCII lookalikes are never folded into an allowed licence.
+        {"expression": "B\u017fD-3-Clause"},
+        {"expression": "I\u017fC"},
+        {"expression": "\uff2d\uff29\uff34"},
+        {"licence": "I\u017fc"},
+        {"licence": "mit licen\u017fe"},
     ],
 )
 def test_missing_or_unknown_licence_fails(
@@ -177,7 +196,12 @@ def test_missing_or_unknown_licence_fails(
 
 
 @pytest.mark.parametrize(
-    "fields", [{}, {"licence": "Proprietary"}, {"expression": "Zlib"}]
+    "fields",
+    [
+        {},
+        {"licence": "Proprietary"},
+        {"expression": "Zlib"},
+    ],
 )
 def test_exception_covers_one_exact_version(
     tmp_path: Path, fields: dict[str, object]
@@ -191,6 +215,43 @@ def test_exception_covers_one_exact_version(
     assert not check_licences.check_distribution(
         dist, exceptions_for(version="1.0.1")
     ).passed
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["::error::forged", "##[error]forged", "fa\u212ae-pkg", "fake pkg", "-fake-pkg"],
+)
+def test_invalid_distribution_name_fails_and_never_starts_a_line(
+    tmp_path: Path, name: str
+) -> None:
+    dist = make_dist(tmp_path, name=name, expression="MIT")
+
+    result = check_licences.check_distribution(dist, {})
+
+    assert not result.passed
+    assert result.verdict == "FAIL (invalid name)"
+    assert result.name.startswith("(invalid name: ")
+
+
+def test_lookalike_name_is_not_covered_by_an_exception(tmp_path: Path) -> None:
+    # U+212A KELVIN SIGN lowers to "k": the name must not match "fake-pkg".
+    dist = make_dist(tmp_path, name="fa\u212ae-pkg")
+
+    result = check_licences.check_distribution(dist, exceptions_for())
+
+    assert not result.passed
+    assert result.verdict == "FAIL (invalid name)"
+
+
+def test_run_output_never_starts_with_metadata(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dist = make_dist(tmp_path, name="::error::forged", expression="MIT")
+
+    assert check_licences.run([dist], write(tmp_path, "")) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith("(invalid name: ")
+    assert not any(line.lstrip().startswith(("::", "##[")) for line in lines)
 
 
 def test_distribution_without_metadata_fails(tmp_path: Path) -> None:
@@ -264,6 +325,13 @@ def test_run_fails_when_nothing_is_installed(tmp_path: Path) -> None:
         ENTRY.replace('"test"', '""'),
         ENTRY.replace('"1.0.0"', "1"),
         ENTRY + ENTRY.replace("Fake.Pkg", "fake-pkg"),
+        # Review of ST4: a GPL found by hand can never become an exception.
+        ENTRY.replace('"none"', '"GPL-3.0-only"'),
+        ENTRY.replace('"none"', '"GNU Affero General Public License v3"'),
+        ENTRY.replace('"none"', '"\uff27\uff30\uff2c v3"'),
+        # Review of ST4: the name must be a valid distribution name.
+        ENTRY.replace("Fake.Pkg", "fa\u212ae-pkg"),
+        ENTRY.replace("Fake.Pkg", "::error::x"),
     ],
 )
 def test_malformed_exceptions_file_exits_2(

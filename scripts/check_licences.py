@@ -8,6 +8,7 @@ Exit status: 0 all distributions pass, 1 at least one fails, 2 the check could n
 import re
 import sys
 import tomllib
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from importlib import metadata
@@ -61,6 +62,11 @@ _GPL = re.compile(
 )
 
 _SPDX_TOKEN = re.compile(r"[()]|[^\s()]+")
+# ASCII only: no Unicode case folding can turn a lookalike into an allowed identifier.
+_SPDX_IDENTIFIER = re.compile(r"[A-Za-z0-9.+:-]+")
+# PEP 508 distribution name, ASCII only. Such a name cannot start a GitHub Actions
+# workflow command ("::") at the start of an output line.
+_DIST_NAME = re.compile(r"[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]")
 _SPDX_OPERATORS = frozenset({"AND", "OR", "WITH", "and", "or", "with"})
 _MAX_SPDX_TOKENS = 100
 _MAX_SHOWN = 80
@@ -131,6 +137,12 @@ def load_exceptions(path: Path) -> dict[tuple[str, str], LicenceException]:
                 f"{where}: every value must be a non-empty string"
             )
         item = LicenceException(**entry)
+        if not _DIST_NAME.fullmatch(item.name):
+            raise ExceptionsFileError(f"{where}: name is not a valid distribution name")
+        if _is_gpl([item.licence]):
+            raise ExceptionsFileError(
+                f"{where}: licence is GPL or AGPL, no exception can lift it"
+            )
         key = (_normalise(item.name), item.version)
         if key in exceptions:
             raise ExceptionsFileError(f"{where} is a duplicate")
@@ -156,7 +168,7 @@ def _spdx_allowed(expression: str) -> bool:
 
     def identifier() -> str:
         token = take()
-        if token in ("", "(", ")") or token in _SPDX_OPERATORS:
+        if token in _SPDX_OPERATORS or not _SPDX_IDENTIFIER.fullmatch(token):
             raise ValueError("identifier expected")
         return token
 
@@ -198,8 +210,16 @@ def _spdx_allowed(expression: str) -> bool:
     return value and position == len(tokens)
 
 
+def _gpl_text(value: str) -> str:
+    """Fold compatibility forms (fullwidth letters) and drop invisible format
+    characters (zero-width space), so that neither can hide GPL from the search."""
+    folded = unicodedata.normalize("NFKC", value)
+    visible = "".join(c for c in folded if unicodedata.category(c) != "Cf")
+    return " ".join(visible.split())
+
+
 def _is_gpl(values: Iterable[str]) -> bool:
-    return any(_GPL.search(" ".join(value.split())) for value in values)
+    return any(_GPL.search(_gpl_text(value)) for value in values)
 
 
 def _licence_of(
@@ -210,8 +230,8 @@ def _licence_of(
         # A present expression is authoritative (PEP 639): no fallback.
         shown = _printable(" | ".join(expressions)) or "(empty License-Expression)"
         return shown, len(expressions) == 1 and _spdx_allowed(expressions[0])
-    if len(free_texts) == 1:
-        recognised = _FREE_TEXT.get(free_texts[0].strip().casefold())
+    if len(free_texts) == 1 and free_texts[0].isascii():
+        recognised = _FREE_TEXT.get(free_texts[0].strip().lower())
         if recognised is not None:
             return recognised, True
     if classifiers:
@@ -236,12 +256,18 @@ def check_distribution(
             str(value) for value in fields.get_all("License-Expression") or []
         ]
         free_texts = [str(value) for value in fields.get_all("License") or []]
+        all_classifiers = [
+            str(item).strip() for item in fields.get_all("Classifier") or []
+        ]
         classifiers = [
+            value for value in all_classifiers if value.startswith("License ::")
+        ]
+        # The GPL search also covers a licence classifier with another spelling
+        # ("license::"), which the allowed table would otherwise never see.
+        licence_like = [
             value
-            for value in (
-                str(item).strip() for item in fields.get_all("Classifier") or []
-            )
-            if value.startswith("License ::")
+            for value in all_classifiers
+            if _gpl_text(value).casefold().startswith("license")
         ]
     except Exception as error:
         # Any unreadable metadata is a failure, never a crash or a pass.
@@ -254,17 +280,24 @@ def check_distribution(
         )
 
     licence, allowed = _licence_of(expressions, free_texts, classifiers)
-    shown_name = _printable(name) or "(unknown)"
+    valid_name = bool(_DIST_NAME.fullmatch(name))
+    if valid_name:
+        shown_name = name
+    else:
+        # Starts with "(": metadata never controls the start of an output line.
+        shown_name = f"(invalid name: {_printable(name)})" if name else "(unknown)"
     shown_version = _printable(version) or "(unknown)"
 
     def result(verdict: str, *, passed: bool) -> Result:
         return Result(shown_name, shown_version, licence, verdict, passed)
 
     # Every source is searched, whatever the order; no exception lifts this failure.
-    if _is_gpl([*expressions, *free_texts, *classifiers]):
+    if _is_gpl([*expressions, *free_texts, *licence_like]):
         return result("FAIL (GPL or AGPL)", passed=False)
     if not name or not version:
         return result("FAIL (no name or version)", passed=False)
+    if not valid_name:
+        return result("FAIL (invalid name)", passed=False)
     if allowed:
         return result("PASS", passed=True)
     exception = exceptions.get((_normalise(name), version))
