@@ -304,6 +304,71 @@ def test_repeated_free_text_fails_without_fallback(tmp_path: Path) -> None:
     assert result.licence == "unrecognised: MIT | MIT"
 
 
+GPL_ESCAPED_BEFORE_M1 = [
+    {"licence": "GPLv3only"},
+    {"licence": "AGPLv3only"},
+    {"licence": "GPL3x"},
+    {"licence": "LicenseGPL"},
+    {"licence": "G.P.L. v3"},
+    {"licence": "G P L v3"},
+    {"licence": "GPLv2orlater"},
+    {"licence": "GPL3only"},
+    {"licence": "GPLversion3"},
+    {"licence": "GNU General Public"},
+    {"licence": "GNU General Pub. License"},
+    # One form for each other rule of the collapsed search.
+    {"licence": "Affero License v3"},
+    {"licence": "GNU General Licence v3"},
+    {"licence": "GNU Public"},
+    {"expression": "LicenseRef-Gpl3only"},
+    {"classifiers": [OSI + "G.P.L."]},
+    {"licence": "G\u146dL"},
+    {"licence": "\u13f3PL"},
+    {"licence": "\u01e5pl"},
+    # A "GPL" right after "Lesser" is still GPL, collapsed or not (the spaced form
+    # already failed before M1 and pins the same choice).
+    {"licence": "GNULesserGPL"},
+    {"licence": "GNU Lesser GPL"},
+]
+
+
+@pytest.mark.parametrize("fields", GPL_ESCAPED_BEFORE_M1)
+def test_collapsed_gpl_forms_fail_even_with_mit_and_an_exception(
+    tmp_path: Path, fields: dict[str, object]
+) -> None:
+    # M1 / N-2 of the s01 review: each form but the last passed the GPL search before.
+    extra = fields.get("classifiers", [])
+    assert isinstance(extra, list)
+    others = {key: value for key, value in fields.items() if key != "classifiers"}
+    dist = make_dist(
+        tmp_path,
+        classifiers=[MIT_CLASSIFIER, *extra],
+        **others,  # type: ignore[arg-type]
+    )
+
+    result = check_licences.check_distribution(dist, exceptions_for())
+
+    assert not result.passed
+    assert result.verdict == "FAIL (GPL or AGPL)"
+
+
+@pytest.mark.parametrize(
+    "licence",
+    [
+        next(iter(fields.values()))
+        for fields in GPL_ESCAPED_BEFORE_M1
+        if "classifiers" not in fields
+    ],
+)
+def test_collapsed_gpl_forms_are_refused_in_the_exceptions_file(
+    tmp_path: Path, licence: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    content = ENTRY.replace('"none"', f'"{licence}"')
+
+    assert check_licences.run([], write(tmp_path, content)) == 2
+    assert "GPL or AGPL" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "fields",
     [
@@ -320,6 +385,17 @@ def test_repeated_free_text_fails_without_fallback(tmp_path: Path) -> None:
         {"classifiers": [GNU + "Library or Lesser General Public License (LGPL)"]},
         {"classifiers": [GNU + "Lesser General Public License v2 (LGPLv2)"]},
         {"expression": "LGPL-2.0-only"},
+        # M1 / N-2: the collapsed search still leaves LGPL alone.
+        {"licence": "LGPLv3only"},
+        {"licence": "LGPL3"},
+        {"licence": "L.G.P.L. v3"},
+        {"licence": "GNU LGPL"},
+        {"licence": "GNULGPLv3"},
+        {"licence": "GNULesserGeneralPublicLicense"},
+        {"licence": "GNULibraryGeneralPublicLicense"},
+        {"licence": "Lesser General Pub. License"},
+        {"expression": "LicenseRef-LGPL3only"},
+        {"expression": "LGPL-2.1-only AND LicenseRef-x"},
     ],
 )
 def test_lgpl_text_is_never_taken_for_gpl(

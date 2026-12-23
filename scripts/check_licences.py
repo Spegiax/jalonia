@@ -60,13 +60,20 @@ _GPL = re.compile(
     r"(?<![a-z0-9])a?gpl(?:v?[0-9][0-9.]*|v)?(?![a-z0-9])"
     r"|gnu (?:affero )?(?:general )?public licen[cs]e"
 )
-# Searched on the same text with every character that is not a letter or a digit
-# removed, so that no spacing or punctuation can hide GPL ("GNUGPLv3",
-# "General-Public-License"). "Lesser" and "Library" (LGPL) never match.
+# Searched on the same text collapsed to its ASCII letters and digits: spaces,
+# punctuation and every character left non-ASCII by the folding are removed first.
+# Deny side, false positives accepted, no right boundary. It matches:
+# - "gpl" anywhere unless right after "l" ("GPLv3only", "AGPLv3only", "LicenseGPL",
+#   "G.P.L. v3", "GNU Lesser GPL"); "LGPL" never matches;
+# - "affero", "gnugeneral" and "gnupublic" anywhere ("GNU General Pub. License");
+# - "generalpub" unless right after "lesser" or "library" (LGPL).
+# It does not cover: a GPL letter written with a lookalike missing from _LOOKALIKES
+# (the collapse removes it, so "G?L" becomes "gl"); a name spelt out in another way
+# ("Gen. Pub. Lic."); "LGPL", "Lesser General Public" or "Library General Public"
+# however they are meant. Such a text is still unrecognised, so it fails unless
+# Victor approves an exception entry, whose licence is found by hand.
 _GPL_SQUASHED = re.compile(
-    r"gnua?gpl"
-    r"|gnu(?:affero)?(?:general)?publiclicen[cs]e"
-    r"|(?<!lesser)(?<!library)generalpubliclicen[cs]e"
+    r"(?<!l)gpl|affero|gnugeneral|gnupublic|(?<!lesser)(?<!library)generalpub"
 )
 # Non-ASCII letters that look like the ASCII letters and digits of the GPL patterns
 # (Cyrillic, Greek, Armenian, Cherokee, Coptic, Lisu, IPA small capitals), mapped
@@ -80,12 +87,12 @@ _LOOKALIKE_SOURCES = {
     "B": "\u0412\u0392\ua4d0",
     "C": "\u0421\ua4da",
     "E": "\u0415\u0395\ua4f0",
-    "G": "\u050c\u13c0\ua4d6",
+    "G": "\u050c\u13c0\u13f3\ua4d6",
     "I": "\u0406\u0399",
     "L": "\u13de\u2cd0\ua4e1\u14aa",
     "N": "\u039d\ua4e0",
     "O": "\u041e\u039f\u0555\ua4f3",
-    "P": "\u0420\u03a1\u13e2\u2ca2\ua4d1",
+    "P": "\u0420\u03a1\u13e2\u146d\u2ca2\ua4d1",
     "R": "\u13a1\ua4e3",
     "S": "\u0405\u13da\ua4e2",
     "U": "\u054d\ua4f4",
@@ -95,7 +102,7 @@ _LOOKALIKE_SOURCES = {
     "b": "\u044c\u0185",
     "c": "\u0441\u03c2\u1d04",
     "e": "\u0435\u04bd\u1d07",
-    "g": "\u0261\u0262\u050d\u0581",
+    "g": "\u01e5\u0261\u0262\u050d\u0581",
     "i": "\u0456\u03b9\u0131",
     "l": "\u04c0\u04cf\u029f\u2cd1\u01c0",
     "n": "\u0578\u0274\u043f",
