@@ -79,9 +79,11 @@ _GPL = re.compile(
 # - "generalpub" unless right after "lesser" or "library" (LGPL).
 # It does not cover: a GPL letter written with a lookalike missing from _LOOKALIKES
 # (the collapse removes it, so "G?L" becomes "gl"); a name spelt out in another way
-# ("Gen. Pub. Lic."); "LGPL", "Lesser General Public" or "Library General Public"
-# however they are meant. Such a text is still unrecognised, so it fails unless
-# Victor approves an exception entry, whose licence is found by hand.
+# ("Gen. Pub. Lic."); "GPL" glued to a word that ends in "l" ("ModelGPLv3",
+# "OriginalGPL"; spaced, "Model GPL v3" is caught); "LGPL", "Lesser General
+# Public" or "Library General Public" however they are meant. Such a text is still
+# unrecognised, so it fails unless Victor approves an exception entry, whose licence
+# is found by hand.
 _GPL_SQUASHED = re.compile(
     r"(?<!l)gpl|affero|gnugeneral|gnupublic|(?<!lesser)(?<!library)generalpub"
 )
