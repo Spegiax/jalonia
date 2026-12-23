@@ -54,12 +54,69 @@ _CLASSIFIERS = {
     _LESSER + "v3 or later (LGPLv3+)": "LGPL-3.0-or-later",
 }
 
-# GPL and AGPL, never LGPL: the word must not be preceded by a letter.
+# GPL and AGPL, never LGPL: the word must not be preceded by a letter. Searched on the
+# text folded by _gpl_text (lowercase, ASCII lookalikes mapped, single spaces).
 _GPL = re.compile(
-    r"(?<![a-z0-9])a?gpl(?:v?[0-9][0-9.]*)?(?![a-z0-9])"
-    r"|gnu (?:affero )?general public licen[cs]e",
-    re.IGNORECASE,
+    r"(?<![a-z0-9])a?gpl(?:v?[0-9][0-9.]*|v)?(?![a-z0-9])"
+    r"|gnu (?:affero )?(?:general )?public licen[cs]e"
 )
+# Searched on the same text with every character that is not a letter or a digit
+# removed, so that no spacing or punctuation can hide GPL ("GNUGPLv3",
+# "General-Public-License"). "Lesser" and "Library" (LGPL) never match.
+_GPL_SQUASHED = re.compile(
+    r"gnua?gpl"
+    r"|gnu(?:affero)?(?:general)?publiclicen[cs]e"
+    r"|(?<!lesser)(?<!library)generalpubliclicen[cs]e"
+)
+# Non-ASCII letters that look like the ASCII letters and digits of the GPL patterns
+# (Cyrillic, Greek, Armenian, Cherokee, Coptic, Lisu, IPA small capitals), mapped
+# before the search. The table is applied before and after case folding, so its keys
+# keep their case (Greek capital NU looks like N, small nu like v).
+# A lookalike missing from this table cannot make a licence pass either: no non-ASCII
+# SPDX identifier, free text or classifier is ever recognised, so the distribution
+# fails unless Victor approves an exception entry, whose licence is found by hand.
+_LOOKALIKE_SOURCES = {
+    "A": "\u0410\u0391\ua4ee",
+    "B": "\u0412\u0392\ua4d0",
+    "C": "\u0421\ua4da",
+    "E": "\u0415\u0395\ua4f0",
+    "G": "\u050c\u13c0\ua4d6",
+    "I": "\u0406\u0399",
+    "L": "\u13de\u2cd0\ua4e1\u14aa",
+    "N": "\u039d\ua4e0",
+    "O": "\u041e\u039f\u0555\ua4f3",
+    "P": "\u0420\u03a1\u13e2\u2ca2\ua4d1",
+    "R": "\u13a1\ua4e3",
+    "S": "\u0405\u13da\ua4e2",
+    "U": "\u054d\ua4f4",
+    "V": "\u0474\u13d9\ua4e6",
+    "Y": "\u0423\u03a5\u04ae\ua4ec",
+    "a": "\u0430\u0251\u03b1",
+    "b": "\u044c\u0185",
+    "c": "\u0441\u03c2\u1d04",
+    "e": "\u0435\u04bd\u1d07",
+    "g": "\u0261\u0262\u050d\u0581",
+    "i": "\u0456\u03b9\u0131",
+    "l": "\u04c0\u04cf\u029f\u2cd1\u01c0",
+    "n": "\u0578\u0274\u043f",
+    "o": "\u043e\u03bf\u1d0f\u0585",
+    "p": "\u0440\u03c1\u1d18",
+    "r": "\u0433\u0280",
+    "s": "\u0455\ua731",
+    "u": "\u03c5\u057d\u1d1c\u028b",
+    "v": "\u03bd\u0475\u1d20",
+    "y": "\u0443\u04af\u03b3",
+    "3": "\u0417\u0437\u01b7\u0292",
+}
+_LOOKALIKES = str.maketrans(
+    {
+        lookalike: target
+        for target, lookalikes in _LOOKALIKE_SOURCES.items()
+        for lookalike in lookalikes
+    }
+)
+# Invisible characters that NFKC keeps and that are not format characters (Cf).
+_INVISIBLE = frozenset("\u115f\u1160\u3164\uffa0\u2800")
 
 _SPDX_TOKEN = re.compile(r"[()]|[^\s()]+")
 # ASCII only: no Unicode case folding can turn a lookalike into an allowed identifier.
@@ -216,15 +273,31 @@ def _spdx_allowed(expression: str) -> bool:
 
 
 def _gpl_text(value: str) -> str:
-    """Fold compatibility forms (fullwidth letters) and drop invisible format
-    characters (zero-width space), so that neither can hide GPL from the search."""
-    folded = unicodedata.normalize("NFKC", value)
-    visible = "".join(c for c in folded if unicodedata.category(c) != "Cf")
-    return " ".join(visible.split())
+    """Fold the text for the GPL search, so that no lookalike can hide GPL.
+
+    Compatibility forms are folded (fullwidth letters), accents and other combining
+    marks are dropped, invisible characters are dropped (zero-width space), the
+    letters of _LOOKALIKES are mapped to ASCII, then the text is case folded.
+    """
+    decomposed = unicodedata.normalize("NFKD", value)
+    visible = "".join(
+        c
+        for c in decomposed
+        if unicodedata.category(c) not in ("Cf", "Mn", "Me") and c not in _INVISIBLE
+    )
+    # Twice: case folding can turn a letter into a lookalike (Cherokee small to
+    # capital letters), and the table can give an ASCII capital.
+    folded = visible.translate(_LOOKALIKES).casefold()
+    folded = folded.translate(_LOOKALIKES).casefold()
+    return " ".join(folded.split())
 
 
 def _is_gpl(values: Iterable[str]) -> bool:
-    return any(_GPL.search(_gpl_text(value)) for value in values)
+    for value in values:
+        text = _gpl_text(value)
+        if _GPL.search(text) or _GPL_SQUASHED.search(re.sub(r"[^a-z0-9]", "", text)):
+            return True
+    return False
 
 
 def _licence_of(
@@ -235,10 +308,16 @@ def _licence_of(
         # A present expression is authoritative (PEP 639): no fallback.
         shown = _printable(" | ".join(expressions)) or "(empty License-Expression)"
         return shown, len(expressions) == 1 and _spdx_allowed(expressions[0])
-    if len(free_texts) == 1 and free_texts[0].isascii():
-        recognised = _FREE_TEXT.get(free_texts[0].strip().lower())
-        if recognised is not None:
-            return recognised, True
+    if free_texts:
+        # V-4 c (Victor, after the security review): a present free text is
+        # recognised or fails, with no fallback to the classifiers. ASCII only, so no
+        # lookalike is ever recognised; an empty or repeated field is unrecognised.
+        if len(free_texts) == 1 and free_texts[0].isascii():
+            recognised = _FREE_TEXT.get(free_texts[0].strip().lower())
+            if recognised is not None:
+                return recognised, True
+        text = _printable(" | ".join(free_texts)) or "(empty License)"
+        return f"unrecognised: {text}", False
     if classifiers:
         identifiers = [_CLASSIFIERS.get(classifier) for classifier in classifiers]
         shown = " AND ".join(
@@ -246,8 +325,7 @@ def _licence_of(
             for identifier, classifier in zip(identifiers, classifiers, strict=True)
         )
         return shown, all(identifier in ALLOWED for identifier in identifiers)
-    text = _printable(" | ".join(free_texts))
-    return (f"unrecognised: {text}" if text else "(none)"), False
+    return "(none)", False
 
 
 def check_distribution(
@@ -266,13 +344,6 @@ def check_distribution(
         ]
         classifiers = [
             value for value in all_classifiers if value.startswith("License ::")
-        ]
-        # The GPL search also covers a licence classifier with another spelling
-        # ("license::"), which the allowed table would otherwise never see.
-        licence_like = [
-            value
-            for value in all_classifiers
-            if _gpl_text(value).casefold().startswith("license")
         ]
     except Exception as error:
         # Any unreadable metadata is a failure, never a crash or a pass.
@@ -296,8 +367,9 @@ def check_distribution(
     def result(verdict: str, *, passed: bool) -> Result:
         return Result(shown_name, shown_version, licence, verdict, passed)
 
-    # Every source is searched, whatever the order; no exception lifts this failure.
-    if _is_gpl([*expressions, *free_texts, *licence_like]):
+    # Every source is searched, whatever the order, and every classifier whatever its
+    # spelling ("Licence :: ... GPL"); no exception lifts this failure.
+    if _is_gpl([*expressions, *free_texts, *all_classifiers]):
         return result("FAIL (GPL or AGPL)", passed=False)
     if not name or not version:
         return result("FAIL (no name or version)", passed=False)

@@ -88,6 +88,39 @@ def exceptions_for(
             "classifiers": ["license :: OSI Approved :: GNU General Public License"],
         },
         {"expression": "MIT", "classifiers": ["License::GPL"]},
+        # Security review of s01 (MIN-1): each input that passed now fails as GPL.
+        {"licence": "GNU Public License", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "General Public License v3", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "GNUGPLv3", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "G\u0420L-3.0", "classifiers": [MIT_CLASSIFIER]},
+        {"expression": "G\u0420L-3.0-only", "classifiers": [MIT_CLASSIFIER]},
+        {
+            "classifiers": [
+                MIT_CLASSIFIER,
+                "Licence :: OSI Approved :: GNU General Public License v3",
+            ]
+        },
+        # Variants of the same inputs.
+        {"licence": "GNU Affero Public License", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "General-Public-License", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "GNU/GPL", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "GNUAGPL", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "GPLv", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "GPLv\u0417", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "\u0262\u1d18\u029f", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "\u0391G\u03a1L", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "\u050c\u03a1L", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "\u13c0\u13e2\u13de", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "\uab90\uabb2\uabae", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "G\u0301PL", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "G\u2800PL", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "G\u3164PL", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "GNU G\u0435neral Public License", "classifiers": [MIT_CLASSIFIER]},
+        {"expression": "MIT", "classifiers": ["Topic :: GNU GPL v3"]},
+        {
+            "expression": "MIT",
+            "classifiers": ["Lizenz :: GNU General Public License v3"],
+        },
     ],
 )
 def test_gpl_and_agpl_fail_even_with_an_exception(
@@ -128,14 +161,10 @@ def test_gpl_and_agpl_fail_even_with_an_exception(
         {"licence": "BSD 3-Clause"},
         {"licence": "ISC"},
         {"licence": "LGPL-3.0-only"},
-        {"licence": "LGPL", "classifiers": [LESSER + "v3 (LGPLv3)"]},
-        {"licence": "GNU LGPL", "classifiers": [MIT_CLASSIFIER]},
-        {
-            "licence": "GNU Lesser General Public License",
-            "classifiers": [MIT_CLASSIFIER],
-        },
-        {"licence": "see the LICENSE file", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "LGPL-3.0-only", "classifiers": [LESSER + "v3 (LGPLv3)"]},
+        {"licence": "MIT", "classifiers": ["License :: Other/Proprietary License"]},
         {"classifiers": [MIT_CLASSIFIER]},
+        {"classifiers": [MIT_CLASSIFIER, "Programming Language :: Python :: 3"]},
         {"classifiers": [OSI + "BSD License"]},
         {"classifiers": [OSI + "Apache Software License"]},
         {"classifiers": [OSI + "ISC License (ISCL)"]},
@@ -192,6 +221,20 @@ def test_allowed_licences_pass(tmp_path: Path, fields: dict[str, object]) -> Non
         {"expression": "MIT OR Zlib"},
         {"expression": "Apache-2.0 WITH LLVM-exception OR MIT"},
         {"expression": "MIT OR (Apache-2.0 WITH LLVM-exception)"},
+        # V-4 c, Victor's decision: a present free text that is not recognised fails,
+        # with no fallback to the classifiers.
+        {"licence": "see the LICENSE file", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "UNKNOWN", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "MIT\nsee LICENSE", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "\uff2d\uff29\uff34", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "M\u0406T", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "LGPL", "classifiers": [LESSER + "v3 (LGPLv3)"]},
+        {"licence": "GNU LGPL", "classifiers": [MIT_CLASSIFIER]},
+        {
+            "licence": "GNU Lesser General Public License",
+            "classifiers": [MIT_CLASSIFIER],
+        },
     ],
 )
 def test_missing_or_unknown_licence_fails(
@@ -212,6 +255,8 @@ def test_missing_or_unknown_licence_fails(
         {"licence": "Proprietary"},
         {"expression": "Zlib"},
         {"expression": "MIT OR LicenseRef-x"},
+        {"licence": "see the LICENSE file", "classifiers": [MIT_CLASSIFIER]},
+        {"licence": "M\u0406T", "classifiers": [MIT_CLASSIFIER]},
     ],
 )
 def test_exception_covers_one_exact_version(
@@ -226,6 +271,57 @@ def test_exception_covers_one_exact_version(
     assert not check_licences.check_distribution(
         dist, exceptions_for(version="1.0.1")
     ).passed
+
+
+def test_repeated_free_text_fails_without_fallback(tmp_path: Path) -> None:
+    folder = tmp_path / "fake_pkg-1.0.0.dist-info"
+    folder.mkdir()
+    lines = [
+        "Metadata-Version: 2.4",
+        "Name: fake-pkg",
+        "Version: 1.0.0",
+        "License: MIT",
+        "License: MIT",
+        f"Classifier: {MIT_CLASSIFIER}",
+    ]
+    (folder / "METADATA").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    result = check_licences.check_distribution(metadata.PathDistribution(folder), {})
+
+    assert not result.passed
+    assert result.verdict == "FAIL (no allowed licence)"
+    assert result.licence == "unrecognised: MIT | MIT"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"licence": "LGPL"},
+        {"licence": "LGPLv3+"},
+        {"licence": "GNU LGPL v3"},
+        {"licence": "GNU Lesser General Public License v3"},
+        {"licence": "GNU Lesser General Public License v2.1 or later"},
+        {"licence": "GNU Library General Public License"},
+        {"licence": "GNU Library or Lesser General Public License (LGPL)"},
+        {"licence": "GNU Lesser-General-Public-License"},
+        {"licence": "GNU L\u0435sser General Public License"},
+        {"licence": "LGPL", "classifiers": [LESSER + "v3 (LGPLv3)"]},
+        {"classifiers": [GNU + "Library or Lesser General Public License (LGPL)"]},
+        {"classifiers": [GNU + "Lesser General Public License v2 (LGPLv2)"]},
+        {"expression": "LGPL-2.0-only"},
+    ],
+)
+def test_lgpl_text_is_never_taken_for_gpl(
+    tmp_path: Path, fields: dict[str, object]
+) -> None:
+    dist = make_dist(tmp_path, **fields)  # type: ignore[arg-type]
+
+    without = check_licences.check_distribution(dist, {})
+    assert not without.passed
+    assert without.verdict == "FAIL (no allowed licence)"
+    covered = check_licences.check_distribution(dist, exceptions_for())
+    assert covered.passed
+    assert covered.verdict == "PASS (exception: found by hand)"
 
 
 @pytest.mark.parametrize(
@@ -340,6 +436,10 @@ def test_run_fails_when_nothing_is_installed(tmp_path: Path) -> None:
         ENTRY.replace('"none"', '"GPL-3.0-only"'),
         ENTRY.replace('"none"', '"GNU Affero General Public License v3"'),
         ENTRY.replace('"none"', '"\uff27\uff30\uff2c v3"'),
+        # Security review of s01 (MIN-1): the broadened search applies here too.
+        ENTRY.replace('"none"', '"G\u0420L-3.0-only"'),
+        ENTRY.replace('"none"', '"GNU Public License"'),
+        ENTRY.replace('"none"', '"GNUGPLv3"'),
         # Review of ST4: the name must be a valid distribution name.
         ENTRY.replace("Fake.Pkg", "fa\u212ae-pkg"),
         ENTRY.replace("Fake.Pkg", "::error::x"),
