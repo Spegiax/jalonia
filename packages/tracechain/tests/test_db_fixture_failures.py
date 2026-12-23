@@ -18,6 +18,19 @@ DSN_VARIABLE = "TRACECHAIN_TEST_DSN"
 # Fictional values: nothing listens on port 1; the password is a marker to search for.
 SENTINEL = "sentinel-not-a-secret"
 UNREACHABLE_DSN = f"postgresql://postgres:{SENTINEL}@127.0.0.1:1/tracechain_test"
+# Malformed DSNs that carry the sentinel: psycopg rejects each one before any network
+# access, and some libpq messages quote parts of the connection string.
+MALFORMED_DSNS = {
+    "unterminated-quote": f"host=127.0.0.1 password='{SENTINEL}",
+    "missing-equals": f"host 127.0.0.1 password={SENTINEL}",
+    # libpq quotes the whole bad token, sentinel included, in its message.
+    "bad-percent-encoding": (
+        f"postgresql://postgres:{SENTINEL}%zz@127.0.0.1:1/tracechain_test"
+    ),
+    "bad-port": f"postgresql://postgres:{SENTINEL}@127.0.0.1:notaport/tracechain_test",
+}
+# A substring of the DSN longer than this many characters must not reach the output.
+LONGEST_ALLOWED_DSN_SUBSTRING = len("host")
 
 INNER_INI = """
 [pytest]
@@ -100,6 +113,49 @@ def test_unreachable_database_fails_without_leaking_the_dsn(
     assert SENTINEL not in output
     assert UNREACHABLE_DSN not in output
     assert "127.0.0.1:1" not in output
+
+
+def leaked_dsn_substrings(dsn: str, output: str) -> list[str]:
+    """Substrings of ``dsn`` longer than the word ``host`` found in ``output``."""
+    size = LONGEST_ALLOWED_DSN_SUBSTRING + 1
+    # Every longer substring contains one of this size, so checking these is enough.
+    return sorted(
+        {dsn[i : i + size] for i in range(len(dsn) - size + 1)}
+        & {output[i : i + size] for i in range(len(output) - size + 1)}
+    )
+
+
+def test_leaked_dsn_substrings_finds_a_fragment() -> None:
+    # The leak detector itself must not be a no-op.
+    dsn = MALFORMED_DSNS["missing-equals"]
+    assert leaked_dsn_substrings(dsn, "error near 127.0.0.1 here") != []
+    assert leaked_dsn_substrings(dsn, "host") == []
+
+
+@pytest.mark.parametrize("dsn", MALFORMED_DSNS.values(), ids=MALFORMED_DSNS.keys())
+@pytest.mark.parametrize(
+    "extra_args", [[], ["-vv", "-l", "--tb=long"]], ids=["default", "verbose"]
+)
+def test_malformed_dsn_fails_without_leaking_it(
+    inner: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    dsn: str,
+    extra_args: list[str],
+) -> None:
+    monkeypatch.setenv(DSN_VARIABLE, dsn)
+    inner.makepyfile(test_inner=MARKED_TEST)
+
+    result = inner.runpytest_subprocess("-m", "db", *extra_args)
+
+    assert_one_setup_error(result)
+    result.stdout.fnmatch_lines(
+        [f"*cannot connect to the test database named by {DSN_VARIABLE}*"]
+    )
+    output = output_of(result)
+    assert SENTINEL not in output
+    assert dsn not in output
+    # Report only the count: the fragments themselves would be DSN parts.
+    assert len(leaked_dsn_substrings(dsn, output)) == 0
 
 
 @pytest.mark.parametrize(
