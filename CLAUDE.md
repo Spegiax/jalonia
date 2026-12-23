@@ -84,9 +84,11 @@ Tests that prove an integrity or security property run against the real PostgreS
 
 | Level | Agent | In this project |
 | --- | --- | --- |
-| Critical | impl-critique | Canonical form and hashing; validation of entries; append with lock; SQL schema, roles and triggers; `verify` core; tampering, concurrency and crash tests; anything touching a trust boundary |
-| Standard | impl-standard | CLI wrapper of `verify` (arguments, output); examples; GitHub Actions workflows; licence check |
+| Critical | impl-critique | Canonical form and hashing; validation of entries; append with lock; SQL schema, roles and triggers; `verify` core; tampering, concurrency and crash tests; licence check; anything touching a trust boundary |
+| Standard | impl-standard | CLI wrapper of `verify` (arguments, output); examples; GitHub Actions workflows |
 | Simple | impl-simple | `pyproject.toml` and uv workspace; ruff, pytest and mypy settings; docker compose PostgreSQL without roles; `.env.example`; documentation skeletons |
+
+Rule: a subtask whose bug could let a check, a test or a protection pass silently is Critical, whatever the table says. Every plan states, for each subtask, how a bug in it would show.
 
 When unsure, take the higher level.
 
