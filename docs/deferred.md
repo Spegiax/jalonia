@@ -1,0 +1,8 @@
+# Deferred ideas (V2 list)
+
+Ideas kept out of the current version. No design work on them before the current version is released. One line per idea, with its source.
+
+| Idea | Source | Added |
+| --- | --- | --- |
+| Retention: segments defined by an explicit `seq` range (first and last), sealed by a closing entry, purged by whole ranges. The V2 spec will set the bounds, the sealing and verification after a purge | D89 | 2026-12-22 |
+| Reuse tracechain in another personal project, to check its usefulness and that it installs alone | P11 | 2026-12-22 |

@@ -1,0 +1,98 @@
+# Jalonia - CLAUDE.md
+
+Jalonia is a personal security project for AI deployment: 5 independent bricks (tracechain, pseudonymizer, egress-guard, tool-guard, token-broker) and 2 libraries (tool-kit, entry-kit), published under the `jalonia-` prefix. Python, uv, PostgreSQL as the only mandatory third-party service. One repository; each brick is a package in `packages/<brick>/`, installable alone, under the `jalonia` namespace (`from jalonia import tracechain`, D90).
+
+Victor validates every plan and merges every PR. When in doubt, stop and ask Victor. Never decide a functional choice.
+
+## Current phase
+
+tracechain V1 only (D56, D58). Contract: `docs/specs/tracechain/contract-v1.md`, split into five specs `s01` to `s05` in the same folder. Status of every spec: `docs/specs/README.md`. Every other idea goes to `docs/deferred.md`, with no design work until V1 is released.
+
+## Non-negotiable rules
+
+1. **Fictional data only.** No real data, and no data, name, process or need of any employer or client, anywhere in the repository or its history.
+2. **Record actions, never content.** No prompt, response or personal value in any log entry. No personal data even as a hash (D73).
+3. **Deny by default.** Invalid input raises an explicit error. Nothing is filtered or fixed silently. A failed check blocks. Never report success when a step failed or could not run.
+4. **Every brick may be compromised.** No brick trusts another on its word.
+5. **AI provider independent.** No brick depends on a specific AI provider.
+6. **Tests cover the extreme and tampering cases**, in addition to the nominal cases, for every brick (D82).
+7. **No secret** in the repository, tests, examples, logs or error messages. Connection strings never appear in an error. `.env` is never committed; `.env.example` holds no real value.
+8. **Never use the em dash character**, in code, docs, commit messages or reports.
+
+## Dependencies and licences
+
+- As few dependencies as possible (D64). Adding a dependency, runtime or development, requires Victor's approval.
+- No GPL or AGPL dependency. LGPL is accepted for a library used without modification (D86).
+- `uv.lock` is committed. Third-party GitHub Actions are pinned by commit SHA; workflows use minimal `permissions`.
+
+## Commands
+
+| Purpose | Command |
+| --- | --- |
+| Lint | `uv run ruff check .` |
+| Format check | `uv run ruff format --check .` |
+| Type check | `uv run mypy --strict -p jalonia.tracechain` |
+| Tests (fast) | `uv run pytest -m "not slow"` |
+| Tests (slow: concurrency, kills, restarts, 100,000 entries) | `uv run pytest -m slow` |
+| Dependency audit | `uvx pip-audit==<version>` over the requirements exported from `uv.lock`; version pinned in the s01 plan. Stable tools only: no uv preview feature |
+| Licence check | The CI job defined in the tracechain V1 plan (fails on GPL or AGPL, allows LGPL per D86) |
+| Test database | `docker compose -f deploy/docker-compose.yml up -d postgres`; tests read `TRACECHAIN_TEST_DSN` |
+
+Tests that prove an integrity or security property run against the real PostgreSQL, never a mock.
+
+## Paths
+
+| What | Path |
+| --- | --- |
+| Contract of a version | `docs/specs/<brick>/contract-v<N>.md` (prevails over the specs) |
+| Spec | `docs/specs/<brick>/sNN-<name>/spec.md` |
+| Plan | `docs/specs/<brick>/sNN-<name>/plan.md` |
+| Progress file (to resume automatically) | `docs/specs/<brick>/sNN-<name>/progress.md` |
+| Status of all specs | `docs/specs/README.md` |
+| Decision log (replaces ADRs) | `docs/technical-decisions.md` |
+| Architecture | `docs/architecture.md` |
+| Threat model | `docs/threat-model.md` |
+| Compliance | `docs/compliance.md` |
+| Deferred ideas (V2 list) | `docs/deferred.md` |
+| Known errors | `.claude/ERRORS.md` (starts empty; no agent edits it, the orchestration does after Victor's approval) |
+| Sub-agents | `.claude/agents/` |
+| French documentation | `docs/fr/` |
+
+## Languages
+
+- Code, identifiers, comments, README, specs and `docs/`: English.
+- `docs/fr/`: French translation of the documentation.
+- Commit messages: English, Conventional Commits, one line (D83).
+- Reports from agents to Victor: French.
+
+## Branches and PRs
+
+- Base branch: `develop`. One branch per task: `feature/<brick>-<task>`, created from `develop`.
+- PRs target `develop`. Never push to `main` or `develop`, never merge, never `push --force`. `main` only receives releases, merged by Victor.
+
+## Workflow
+
+1. The main session (architect) reads the contract and the spec, and writes `plan.md`: subtasks, level of each, test of each test case of the spec, and a line "Security review: yes/no" with its reason. Use as a reminder, not a rule: dependencies, CI, Docker, SQL, roles, trust boundaries.
+2. **plan-reviewer** reviews the plan. The architect then presents plan and review to Victor and waits for his approval, including the security review decision, which Victor makes case by case.
+3. Each subtask goes to the implementer of its level (below). Sub-agents never commit.
+4. After each subtask, the orchestration runs lint, format check, type check and fast tests, then commits.
+5. Before the PR: slow tests, dependency audit, licence check, then **code-reviewer**, and **security-reviewer** if the validated plan says so.
+6. The orchestration updates `docs/specs/README.md` and `progress.md`, then opens the PR to `develop`. No automatic merge.
+
+## Levels
+
+| Level | Agent | In this project |
+| --- | --- | --- |
+| Critical | impl-critique | Canonical form and hashing; validation of entries; append with lock; SQL schema, roles and triggers; `verify` core; tampering, concurrency and crash tests; anything touching a trust boundary |
+| Standard | impl-standard | CLI wrapper of `verify` (arguments, output); examples; GitHub Actions workflows; licence check |
+| Simple | impl-simple | `pyproject.toml` and uv workspace; ruff, pytest and mypy settings; docker compose PostgreSQL without roles; `.env.example`; documentation skeletons |
+
+When unsure, take the higher level.
+
+## What every PR states
+
+- Claude Code's time: the orchestration records the UTC time when it starts the task and when it opens the PR (`date -u`), and writes both times and the duration (D76).
+- Victor's time: an empty line "Victor's time:" that he fills in.
+- Each test case of the spec and the test that proves it.
+- The verdict of code-reviewer, and of security-reviewer when it ran.
+- Anything added to `docs/deferred.md`.
