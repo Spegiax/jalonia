@@ -94,7 +94,7 @@ When unsure, take the higher level.
 
 ## What every PR states
 
-- Claude Code's time: the orchestration records the UTC time when it starts the task and when it opens the PR (`date -u`), and writes both times and the duration (D76).
+- Orchestration time: the orchestration records the UTC time when it starts the task and when it opens the PR (`date -u`), and writes both times and the duration (D76).
 - Victor's time: an empty line "Victor's time:" that he fills in.
 - Each test case of the spec and the test that proves it.
 - The verdict of code-reviewer, and of security-reviewer when it ran.
