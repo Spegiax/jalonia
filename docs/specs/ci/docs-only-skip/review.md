@@ -10,3 +10,4 @@ One line per point: what was chosen, why, how to undo.
 | R4 | The `docs/deferred.md` line is written in English | `docs/` is in English; only `docs/technical-decisions.md` is in French (D99) | Translate the line |
 | R5 | D100 placed after D95 on a branch from `develop`, where D99 (PR #5) is not yet | Number given by the brief; the conflict with PR #5 is a one-line merge | Renumber |
 | R6 | The `db` fast test was not run locally (no local password for the compose database); it runs in CI | The change touches no code | Run it with `TRACECHAIN_TEST_DSN` set |
+| R7 | No `progress.md` for this task | No spec; the task fits in one PR and its status is in `docs/specs/README.md` | Add `progress.md` in this folder |

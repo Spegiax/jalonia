@@ -174,7 +174,10 @@ def trigger_problems(workflow: str) -> list[str]:
             "pull_request_target, workflow_dispatch or workflow_run is present"
         )
     if _top_level_block(workflow, "on") != _EXPECTED_TRIGGERS:
-        problems.append("the triggers are not exactly pull_request and push on develop")
+        problems.append(
+            "the triggers are not exactly pull_request and push on develop,"
+            " each with paths-ignore docs/** and **/*.md"
+        )
     return problems
 
 

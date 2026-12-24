@@ -42,3 +42,4 @@ Security review: no (Victor, 2026-12-24). code-reviewer only, one round.
 - With a required status check on `develop`, a documentation-only PR would stay pending: recorded in `docs/deferred.md`.
 - A documentation-only PR shows no CI run, even when `develop` is red.
 - A non-`.md` file under `docs/` (none today) would skip ruff.
+- GitHub filters paths on the first 300 changed files only: a very large PR whose first 300 files are all documentation could be skipped.
