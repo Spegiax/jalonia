@@ -345,6 +345,148 @@ OTHER_CASES += [
     ),
 ]
 
+# Security review A: a parent table, a partitioned parent or a child table. Tables are
+# created in the schema tracechain, which the cleanup of conftest.py drops.
+PARENT = "tracechain.tracechain_test_parent"
+OTHER_CASES += [
+    (
+        "schema-dropped",
+        ["DROP SCHEMA tracechain CASCADE"],
+        f"table {TABLE}: permanent ordinary table, not a partition",
+        "missing",
+    ),
+    (
+        "inherits-from-parent-with-update-granted",
+        [
+            f"CREATE TABLE {PARENT} (LIKE {TABLE})",
+            f"ALTER TABLE {TABLE} INHERIT {PARENT}",
+            f"GRANT UPDATE ON {PARENT} TO tracechain_writer",
+        ],
+        f"table {TABLE}: no parent or child table",
+        "parents 1, children 0",
+    ),
+    (
+        # PostgreSQL accepts it: the partitioned parent made by LIKE has no unique
+        # constraint, and a partition may have more constraints than its parent.
+        "attached-as-partition",
+        [
+            f"CREATE TABLE {PARENT} (LIKE {TABLE}) PARTITION BY RANGE (seq)",
+            f"ALTER TABLE {PARENT} ATTACH PARTITION {TABLE}"
+            " FOR VALUES FROM (MINVALUE) TO (MAXVALUE)",
+            f"GRANT UPDATE ON {PARENT} TO tracechain_writer",
+        ],
+        f"table {TABLE}: permanent ordinary table, not a partition",
+        "partition yes",
+    ),
+    (
+        "child-table",
+        [f"CREATE TABLE tracechain.tracechain_test_child () INHERITS ({TABLE})"],
+        f"table {TABLE}: no parent or child table",
+        "parents 0, children 1",
+    ),
+]
+
+# Security review B: attributes of the three roles, members of the owner, functions
+# owned by the owner.
+OTHER_CASES += [
+    *(
+        (
+            f"{role.removeprefix('tracechain_')}-{attribute.lower()}",
+            [f"ALTER ROLE {role} {attribute}"],
+            f"attributes of {role}",
+            attribute,
+        )
+        for role, attribute in (
+            ("tracechain_owner", "LOGIN"),
+            ("tracechain_writer", "SUPERUSER"),
+            ("tracechain_reader", "BYPASSRLS"),
+            ("tracechain_writer", "CREATEROLE"),
+            ("tracechain_reader", "CREATEDB"),
+            ("tracechain_owner", "REPLICATION"),
+        )
+    ),
+    (
+        "owner-granted-to-a-login",
+        [
+            "CREATE ROLE tracechain_test_owner_login LOGIN",
+            "GRANT tracechain_owner TO tracechain_test_owner_login",
+        ],
+        "members of tracechain_owner",
+        "1 member(s)",
+    ),
+    (
+        "security-definer-function-owned-by-owner",
+        [
+            "CREATE FUNCTION tracechain.tracechain_test_definer() RETURNS integer"
+            " LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp"
+            " AS $body$ SELECT 1 $body$",
+            "ALTER FUNCTION tracechain.tracechain_test_definer()"
+            " OWNER TO tracechain_owner",
+        ],
+        "functions owned by tracechain_owner",
+        "tracechain.tracechain_test_definer()",
+    ),
+    (
+        # In another schema: DROP OWNED BY tracechain_owner in the cleanup drops it.
+        "procedure-in-public-owned-by-owner",
+        [
+            "CREATE PROCEDURE public.tracechain_test_procedure() LANGUAGE sql"
+            " AS $body$ SELECT 1 $body$",
+            "ALTER PROCEDURE public.tracechain_test_procedure()"
+            " OWNER TO tracechain_owner",
+        ],
+        "functions owned by tracechain_owner",
+        "public.tracechain_test_procedure()",
+    ),
+]
+
+# Security review F. A trigger function in LANGUAGE sql cannot be created
+# (PostgreSQL: SQL functions cannot return type trigger), so the language is changed
+# in pg_proc directly, as a superuser can.
+OTHER_CASES += [
+    (
+        "function-language-changed",
+        [
+            "UPDATE pg_catalog.pg_proc SET prolang = (SELECT l.oid FROM"
+            " pg_catalog.pg_language AS l WHERE l.lanname = 'sql')"
+            " WHERE oid = 'tracechain.tracechain_refuse_change()'"
+            "::pg_catalog.regprocedure"
+        ],
+        FUNCTION_PROTECTION,
+        "language sql",
+    ),
+    (
+        "function-extra-setting",
+        [f"ALTER FUNCTION {FUNCTION} SET work_mem = '64kB'"],
+        FUNCTION_PROTECTION,
+        "config other (2 settings)",
+    ),
+    (
+        "reader-member-of-another-role",
+        [
+            "CREATE ROLE tracechain_test_group NOLOGIN",
+            "GRANT tracechain_test_group TO tracechain_reader",
+        ],
+        "memberships of tracechain_reader",
+        "tracechain_test_group",
+    ),
+    (
+        "owner-member-of-another-role",
+        [
+            "CREATE ROLE tracechain_test_group NOLOGIN",
+            "GRANT tracechain_test_group TO tracechain_owner",
+        ],
+        "memberships of tracechain_owner",
+        "tracechain_test_group",
+    ),
+    (
+        "reader-select-revoked",
+        ["REVOKE SELECT ON tracechain.tracechain_entries FROM tracechain_reader"],
+        READER,
+        "none",
+    ),
+]
+
 CASES = trigger_cases() + OTHER_CASES
 
 
@@ -415,6 +557,39 @@ def test_tc33_writer_maintain_is_reported(
     assert chain_check() == 10
     pg_admin.execute(f"GRANT MAINTAIN ON {TABLE} TO tracechain_writer")
     assert_missing(verify(pg_tracechain.reader.reveal()), WRITER, "MAINTAIN")
+
+
+@pytest.mark.db
+def test_tc33_writer_member_of_pg_maintain_is_reported(
+    pg_tracechain: TracechainDsns,
+    pg_admin: PgConnection,
+    writer_journal: Journal,
+    chain_check: ChainCheck,
+) -> None:
+    if server_version(pg_admin) < 170000:
+        pytest.skip("pg_maintain exists from PostgreSQL 17")
+    append_entries(writer_journal, 10)
+    assert chain_check() == 10
+    pg_admin.execute("GRANT pg_maintain TO tracechain_writer")
+    result = verify(pg_tracechain.reader.reveal())
+    # The privilege check (item 4) comes before the memberships (item 7).
+    assert_missing(result, WRITER, "MAINTAIN")
+    assert isinstance(result, Anomaly)
+    assert result.found == "INSERT, MAINTAIN, SELECT"
+
+
+@pytest.mark.db
+def test_dropped_table_is_a_missing_protection(
+    pg_tracechain: TracechainDsns, pg_admin: PgConnection
+) -> None:
+    # The lock of verify meets a missing table (UndefinedTable): exit 1, not 2.
+    pg_admin.execute(f"DROP TABLE {TABLE}")
+    assert verify(pg_tracechain.reader.reveal()) == Anomaly(
+        "PROTECTION_MISSING",
+        None,
+        f"table {TABLE}: permanent ordinary table, not a partition",
+        "missing",
+    )
 
 
 @pytest.mark.db

@@ -11,15 +11,25 @@ import json
 import secrets
 import socket
 import subprocess
+import threading
+import time
 from collections.abc import Callable
 from typing import NamedTuple, Protocol
 
+import psycopg
 import pytest
 from jalonia.tracechain import HASHED_FIELDS, Entry, Journal, compute_entry_hash
-from jalonia.tracechain._verify import Anomaly, Valid, VerifyError, verify
+from jalonia.tracechain import _verify as verify_module
+from jalonia.tracechain._verify import (
+    CONNECTION_PARAMETERS,
+    Anomaly,
+    Valid,
+    VerifyError,
+    verify,
+)
 from psycopg import Connection, sql
 from psycopg.abc import Params, Query
-from psycopg.conninfo import make_conninfo
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.types.json import Jsonb
 
 PgConnection = Connection[tuple[object, ...]]
@@ -161,6 +171,7 @@ def test_session_defaults_of_the_reader_are_overridden(
     for statement in (
         sql.SQL("ALTER ROLE {} SET search_path = public"),
         sql.SQL("ALTER ROLE {} SET lock_timeout = 0"),
+        sql.SQL("ALTER ROLE {} SET statement_timeout = '5min'"),
         sql.SQL("ALTER ROLE {} SET default_transaction_isolation = 'serializable'"),
         sql.SQL("ALTER ROLE {} SET default_transaction_read_only = off"),
     ):
@@ -267,6 +278,160 @@ def test_login_member_of_no_role_is_refused(
     # to_regprocedure in the protection check is refused (exit 2).
     assert (error.step, error.detail) == ("protections", "InsufficientPrivilege")
     assert password not in str(error)
+
+
+MEMBER_LOGIN = "tracechain_test_member_login"
+
+
+@pytest.mark.parametrize(
+    ("statements", "detail"),
+    [
+        pytest.param(
+            ["GRANT tracechain_writer TO {login} WITH INHERIT FALSE, SET TRUE"],
+            "member of a role that has INSERT",
+            id="writer-set-without-inherit",
+        ),
+        pytest.param(
+            ["GRANT pg_write_all_data TO {login} WITH INHERIT FALSE, SET FALSE"],
+            "member of a role that has INSERT, UPDATE, DELETE",
+            id="pg-write-all-data-without-inherit-or-set",
+        ),
+        pytest.param(
+            [
+                "CREATE ROLE tracechain_test_super SUPERUSER NOLOGIN",
+                "GRANT tracechain_test_super TO {login} WITH INHERIT FALSE, SET TRUE",
+            ],
+            "member of a superuser role",
+            id="superuser-role-set-without-inherit",
+        ),
+    ],
+)
+@pytest.mark.db
+def test_reader_login_member_of_a_writing_role_is_refused(
+    pg_tracechain: TracechainDsns,
+    pg_admin: PgConnection,
+    statements: list[str],
+    detail: str,
+) -> None:
+    # D107: a privilege the session user can reach by SET ROLE, or that its own
+    # privilege functions do not count (INHERIT FALSE), still makes it a writing role.
+    password = create_login_without_role(pg_admin, MEMBER_LOGIN)
+    login = sql.Identifier(MEMBER_LOGIN)
+    pg_admin.execute(sql.SQL("GRANT tracechain_reader TO {}").format(login))
+    for statement in statements:
+        pg_admin.execute(sql.SQL(statement).format(login=login))  # type: ignore[arg-type]
+    dsn = make_conninfo(
+        pg_tracechain.superuser.reveal(), user=MEMBER_LOGIN, password=password
+    )
+    error = verify_error(dsn)
+    assert (error.step, error.detail) == (
+        "role_check",
+        f"the session role is not a read-only role ({detail})",
+    )
+    assert password not in str(error)
+
+
+@pytest.mark.db
+def test_connection_parameters_prevail_over_the_conninfo(
+    pg_tracechain: TracechainDsns,
+    writer_journal: Journal,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entries = append_entries(writer_journal, 2)
+    real_connect = verify_module.psycopg.connect
+    seen: list[dict[str, object]] = []
+
+    def recording_connect(conninfo: str, **kwargs: object) -> object:
+        options = conninfo_to_dict(conninfo)
+        # Only the keys under test are kept: the password never reaches an assert.
+        seen.append({key: options.get(key) for key in CONNECTION_KEYS})
+        return real_connect(conninfo, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(verify_module.psycopg, "connect", recording_connect)
+    dsn = make_conninfo(
+        pg_tracechain.reader.reveal(),
+        keepalives=0,
+        keepalives_idle=1000,
+        tcp_user_timeout=0,
+        connect_timeout=100,
+    )
+    assert verify(dsn) == Valid(2, 2, entries[-1].entry_hash)
+    assert seen == [
+        {
+            "connect_timeout": "10",
+            "keepalives": "1",
+            "keepalives_idle": "30",
+            "keepalives_interval": "10",
+            "keepalives_count": "3",
+            "tcp_user_timeout": "60000",
+        }
+    ]
+    assert {key: str(value) for key, value in CONNECTION_PARAMETERS.items()} == seen[0]
+
+
+CONNECTION_KEYS = (
+    "connect_timeout",
+    "keepalives",
+    "keepalives_idle",
+    "keepalives_interval",
+    "keepalives_count",
+    "tcp_user_timeout",
+)
+
+
+def lock_waiters(conn: PgConnection) -> int:
+    row = conn.execute(
+        "SELECT pg_catalog.count(*) FROM pg_catalog.pg_locks AS l"
+        " WHERE l.relation = 'tracechain.tracechain_entries'::pg_catalog.regclass"
+        " AND NOT l.granted"
+    ).fetchone()
+    assert row is not None
+    return int(str(row[0]))
+
+
+@pytest.mark.db
+def test_snapshot_starts_after_the_lock(
+    pg_tracechain: TracechainDsns,
+    pg_admin: PgConnection,
+    writer_journal: Journal,
+) -> None:
+    # Another session holds ACCESS EXCLUSIVE and inserts entry 11. verify waits for
+    # the lock; the other session commits; verify must see entry 11. A snapshot taken
+    # before the lock (or no lock) would give 10 entries.
+    entries = append_entries(writer_journal, 10)
+    holder = psycopg.connect(pg_tracechain.superuser.reveal(), autocommit=False)
+    outcome: list[object] = []
+    try:
+        holder.execute(f"LOCK TABLE {TABLE} IN ACCESS EXCLUSIVE MODE")
+        stored_row = holder.execute(ROWS_AT_QUERY, (10,)).fetchone()
+        assert stored_row is not None
+        row = dict(zip(COLUMNS, stored_row, strict=True))
+        fields = {name: row[name] for name in HASHED_FIELDS}
+        fields.update(seq=11, span_id=f"{11:016x}", prev_hash=entries[-1].entry_hash)
+        new_hash = compute_entry_hash(fields)
+        values = [fields[name] for name in HASHED_FIELDS]
+        values[HASHED_FIELDS.index("attrs")] = Jsonb(fields["attrs"])
+        holder.execute(INSERT_QUERY, (*values, new_hash))
+
+        def run() -> None:
+            try:
+                outcome.append(verify(pg_tracechain.reader.reveal()))
+            except VerifyError as error:
+                outcome.append(error)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        deadline = time.monotonic() + 5.0
+        while lock_waiters(pg_admin) == 0:
+            if time.monotonic() > deadline:
+                pytest.fail("verify never waited for the table lock", pytrace=False)
+            time.sleep(0.01)
+        holder.commit()
+        thread.join(timeout=30.0)
+        assert not thread.is_alive()
+    finally:
+        holder.close()
+    assert outcome == [Valid(11, 11, new_hash)]
 
 
 # Execution errors.

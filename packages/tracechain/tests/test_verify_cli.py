@@ -6,6 +6,7 @@ Tests marked ``db`` run the installed command in a separate process with
 must never appear in stdout or stderr. All values are fictional.
 """
 
+import io
 import os
 import re
 import secrets
@@ -31,6 +32,7 @@ Tamper = Callable[[Query, Params], int]
 
 TABLE = "tracechain.tracechain_entries"
 NO_ROLE_LOGIN = "tracechain_test_norole_login"
+MEMBER_LOGIN = "tracechain_test_member_login"
 UPDATE_TRIGGER = "tracechain_entries_no_update"
 HASH = re.compile(r"sha256:[0-9a-f]{64}")
 USAGE_ERROR = "ERROR arguments: usage: tracechain verify\n"
@@ -288,6 +290,44 @@ def test_writer_session_exits_2(
     assert reason == "the session role is not a read-only role (has INSERT)"
 
 
+@pytest.mark.db
+def test_reader_login_that_can_set_role_to_the_writer_exits_2(
+    pg_tracechain: TracechainDsns, pg_admin: PgConnection, run_verify: RunVerify
+) -> None:
+    # D107: member of tracechain_reader, and of tracechain_writer WITH INHERIT FALSE,
+    # SET TRUE: its own privileges show SELECT only, but SET ROLE gives INSERT.
+    password = create_login_without_role(pg_admin, MEMBER_LOGIN)
+    login = sql.Identifier(MEMBER_LOGIN)
+    pg_admin.execute(sql.SQL("GRANT tracechain_reader TO {}").format(login))
+    pg_admin.execute(
+        sql.SQL("GRANT tracechain_writer TO {} WITH INHERIT FALSE, SET TRUE").format(
+            login
+        )
+    )
+    dsn = make_conninfo(
+        pg_tracechain.superuser.reveal(), user=MEMBER_LOGIN, password=password
+    )
+    reason = assert_error(run_verify(dsn), "role_check", password)
+    assert reason == (
+        "the session role is not a read-only role (member of a role that has INSERT)"
+    )
+
+
+@pytest.mark.db
+def test_dropped_table_exits_1(
+    pg_tracechain: TracechainDsns, pg_admin: PgConnection, run_verify: RunVerify
+) -> None:
+    pg_admin.execute(f"DROP TABLE {TABLE}")
+    completed = run_verify(pg_tracechain.reader)
+    assert_secret_absent(completed, password_of(pg_tracechain.reader))
+    assert (completed.returncode, completed.stdout, completed.stderr) == (
+        1,
+        "ANOMALY type=PROTECTION_MISSING seq=- expected=table"
+        f" {TABLE}: permanent ordinary table, not a partition found=missing\n",
+        "",
+    )
+
+
 def test_malformed_dsn_exits_2_without_the_password(run_verify: RunVerify) -> None:
     # libpq copies a fragment of a malformed string into its message.
     secret = canary()
@@ -527,6 +567,121 @@ def test_usage_error_in_process_never_calls_verify(
     assert cli.main(["verify", f"--dsn={fake_dsn}"]) == 2
     assert capsys.readouterr() == ("", USAGE_ERROR)
     assert calls == []
+
+
+# Standard streams: a line that cannot be written exits 2.
+
+
+class FailingStream(io.StringIO):
+    """A text stream whose ``write`` or ``flush`` raises ``OSError``."""
+
+    def __init__(self, failing: str) -> None:
+        super().__init__()
+        self.failing = failing
+
+    def write(self, text: str) -> int:
+        if self.failing == "write":
+            raise OSError(28, "No space left on device")
+        return super().write(text)
+
+    def flush(self) -> None:
+        if self.failing == "flush":
+            raise OSError(32, "Broken pipe")
+        super().flush()
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_missing_standard_stream_exits_2(
+    stream: str, fake_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = replace_verify(monkeypatch, Valid(0, None, None))
+    monkeypatch.setattr(sys, stream, None)
+    assert cli.main(["verify"]) == 2
+    assert calls == []
+
+
+@pytest.mark.parametrize("failing", ["write", "flush"])
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        pytest.param(Valid(0, None, None), id="valid"),
+        pytest.param(Anomaly("SEQ_GAP", 2, "2", "3"), id="anomaly"),
+    ],
+)
+def test_failed_stdout_exits_2(
+    failing: str,
+    outcome: Valid | Anomaly,
+    fake_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    replace_verify(monkeypatch, outcome)
+    monkeypatch.setattr(sys, "stdout", FailingStream(failing))
+    assert cli.main(["verify"]) == 2
+    # OSError with errno EPIPE is built as BrokenPipeError.
+    expected = "OSError" if failing == "write" else "BrokenPipeError"
+    assert capsys.readouterr().err == f"ERROR unexpected: {expected}\n"
+
+
+@pytest.mark.parametrize("failing", ["write", "flush"])
+def test_failed_stderr_exits_2(
+    failing: str, fake_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replace_verify(monkeypatch, VerifyError("read_chain", "QueryCanceled"))
+    monkeypatch.setattr(sys, "stderr", FailingStream(failing))
+    assert cli.main(["verify"]) == 2
+
+
+CLOSED_STDOUT_SCRIPT = """
+import sys
+from jalonia.tracechain import _cli
+from jalonia.tracechain._verify import Valid
+_cli.verify = lambda conninfo: Valid(0, None, None)
+sys.exit(_cli.main(["verify"]))
+"""
+
+
+def run_script_with_stdout(stdout: int) -> Completed:
+    environment = {
+        name: os.environ[name] for name in ("PATH", "HOME") if name in os.environ
+    }
+    environment["TRACECHAIN_DSN"] = f"host=127.0.0.1 password={canary()}"
+    # S603: the interpreter of the test run with a script written in this file.
+    return subprocess.run(  # noqa: S603
+        [sys.executable, "-c", CLOSED_STDOUT_SCRIPT],
+        env=environment,
+        stdout=stdout,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def test_closed_stdout_pipe_exits_2() -> None:
+    # The interpreter flushes stdout again at exit: without the line sent to
+    # os.devnull, the exit code would be 120.
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        completed = run_script_with_stdout(write_end)
+    finally:
+        os.close(write_end)
+    assert (completed.returncode, completed.stderr) == (
+        2,
+        "ERROR unexpected: BrokenPipeError\n",
+    )
+
+
+def test_full_device_on_stdout_exits_2() -> None:
+    if not Path("/dev/full").exists():
+        pytest.skip("/dev/full exists on Linux only")
+    with Path("/dev/full").open("w") as full:
+        completed = run_script_with_stdout(full.fileno())
+    assert (completed.returncode, completed.stderr) == (
+        2,
+        "ERROR unexpected: OSError\n",
+    )
 
 
 # The tamper fixture itself.

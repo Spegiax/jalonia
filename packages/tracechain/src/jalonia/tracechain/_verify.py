@@ -7,16 +7,27 @@ interface.
 ``verify(conninfo)`` runs in one connection and one transaction:
 
 1. ``SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`` as the first
-   statement, then, by ``set_config`` with ``is_local``,
-   ``search_path = pg_catalog, pg_temp`` and ``lock_timeout``; the four values are read
-   back and checked. The chain and the catalogue queries see one snapshot, and the
-   session cannot write;
+   statement, then ``SET LOCAL`` of ``search_path = pg_catalog, pg_temp``,
+   ``lock_timeout`` and ``statement_timeout``, then
+   ``LOCK TABLE tracechain.tracechain_entries IN ACCESS SHARE MODE``. None of these
+   statements takes the snapshot, so the snapshot starts after the lock is granted:
+   a transaction holding a conflicting lock (``DROP TABLE``, most ``ALTER TABLE``
+   forms) has ended, and the table cannot be dropped or rewritten during the run. A
+   missing table or schema at the lock is a ``PROTECTION_MISSING`` for the table. A
+   role without any privilege on the table cannot take the lock: it is rolled back to
+   a savepoint, the protections are still checked, and step 3 refuses the role, so the
+   chain is never read without the lock. The settings and ``server_version_num`` are
+   then read back in one query, the first that takes the snapshot. The chain and the
+   catalogue queries see one snapshot, and the session cannot write;
 2. protection check (D88, D108), ``_check_protections``, first as B7 says: a missing
    protection is reported whatever the session role;
-3. session role check (D107): neither the session user nor the current user is a
-   superuser, and on ``tracechain.tracechain_entries`` the current user has ``SELECT``
-   and none of the other table privileges, column-level grants and grants received
-   through role membership or ``PUBLIC`` included;
+3. session role check (D107), after the protections and before the chain: neither
+   the session user nor the current user is a superuser; on
+   ``tracechain.tracechain_entries`` the current user has ``SELECT`` and none of the
+   other table privileges, column-level grants and grants received through role
+   membership or ``PUBLIC`` included; and no role the session user is a member of
+   (``pg_has_role`` with ``MEMBER``: with or without ``INHERIT`` or ``SET``) is a
+   superuser or holds a privilege other than ``SELECT`` on the table;
 4. chain check: every entry read in ``seq`` order through a server-side cursor, in
    batches of ``FETCH_SIZE`` rows, and checked by ``check_rows``. Only the previous
    ``seq``, the previous ``entry_hash`` and the count are kept, so memory does not grow
@@ -28,6 +39,10 @@ value of an entry (rule 2): a found ``prev_hash`` or ``entry_hash`` that is not 
 form ``sha256:`` + 64 lowercase hexadecimal digits is given as ``not a hash (length
 <n>)``, so a name or a terminal escape sequence written in a tampered row is never
 shown.
+
+Connection. ``connect_timeout``, TCP keepalives and ``tcp_user_timeout`` are passed as
+connection parameters, so a server that stops answering ends the run with an error
+instead of a wait without end.
 
 Errors. Any failure to run the check (connection, settings, session role, driver error)
 raises ``VerifyError`` naming the step and the exception type or the reason, never the
@@ -50,12 +65,15 @@ from jalonia.tracechain._entry import (
     compute_entry_hash,
 )
 from jalonia.tracechain._schema import schema_sql
+from psycopg.conninfo import make_conninfo
 
 __all__ = [
     "CHAIN_COLUMNS",
+    "CONNECTION_PARAMETERS",
     "CONNECT_TIMEOUT_S",
     "FETCH_SIZE",
     "LOCK_TIMEOUT_MS",
+    "STATEMENT_TIMEOUT_MS",
     "Anomaly",
     "AnomalyType",
     "Valid",
@@ -71,6 +89,19 @@ CONNECT_TIMEOUT_S = 10
 
 LOCK_TIMEOUT_MS = 10_000
 """``lock_timeout`` of the transaction, in milliseconds."""
+
+STATEMENT_TIMEOUT_MS = 60_000
+"""``statement_timeout`` of the transaction, in milliseconds."""
+
+CONNECTION_PARAMETERS: dict[str, int] = {
+    "connect_timeout": CONNECT_TIMEOUT_S,
+    "keepalives": 1,
+    "keepalives_idle": 30,
+    "keepalives_interval": 10,
+    "keepalives_count": 3,
+    "tcp_user_timeout": 60_000,
+}
+"""libpq parameters given to ``psycopg.connect``; they prevail over the conninfo."""
 
 FETCH_SIZE = 1000
 """Rows fetched from the server-side cursor at a time."""
@@ -93,18 +124,29 @@ _CURSOR_NAME = "tracechain_verify_chain"
 
 # First statement of the transaction: psycopg sends BEGIN just before it.
 _SET_TRANSACTION = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
-# set_config with is_local true is SET LOCAL, with the value as a query parameter.
-_CONFIGURE = (
-    "SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true),"
-    " pg_catalog.set_config('lock_timeout', %s, true)"
+# SET LOCAL, LOCK TABLE and SET TRANSACTION take no snapshot (a SELECT would): the
+# snapshot of the transaction starts after the lock. The values are fixed literals,
+# equal to LOCK_TIMEOUT_MS and STATEMENT_TIMEOUT_MS; the read back checks them.
+_SET_LOCAL = (
+    "SET LOCAL search_path = pg_catalog, pg_temp",
+    "SET LOCAL lock_timeout = 10000",
+    "SET LOCAL statement_timeout = 60000",
 )
-# Read back in a separate statement; pg_settings gives lock_timeout in milliseconds.
+_LOCK = "LOCK TABLE tracechain.tracechain_entries IN ACCESS SHARE MODE"
+# Neither takes a snapshot either. Used only when the lock is refused for lack of
+# privilege, so the protection check can still run.
+_SAVEPOINT = "SAVEPOINT tracechain_verify_lock"
+_ROLLBACK_TO_SAVEPOINT = "ROLLBACK TO SAVEPOINT tracechain_verify_lock"
+# Read back after the lock; pg_settings gives both timeouts in milliseconds.
 _READ_SETTINGS = (
     "SELECT pg_catalog.current_setting('search_path'),"
     " (SELECT s.setting FROM pg_catalog.pg_settings AS s"
     " WHERE s.name = 'lock_timeout'),"
+    " (SELECT s.setting FROM pg_catalog.pg_settings AS s"
+    " WHERE s.name = 'statement_timeout'),"
     " pg_catalog.current_setting('transaction_isolation'),"
-    " pg_catalog.current_setting('transaction_read_only')"
+    " pg_catalog.current_setting('transaction_read_only'),"
+    " pg_catalog.current_setting('server_version_num')"
 )
 
 # Session role (D107). SESSION_USER and CURRENT_USER are both checked: a role default
@@ -114,9 +156,7 @@ _READ_SESSION = (
     " (SELECT r.rolsuper FROM pg_catalog.pg_roles AS r"
     " WHERE r.rolname = SESSION_USER),"
     " (SELECT r.rolsuper FROM pg_catalog.pg_roles AS r"
-    " WHERE r.rolname = CURRENT_USER),"
-    " pg_catalog.current_setting('server_version_num'),"
-    " pg_catalog.to_regclass('tracechain.tracechain_entries') IS NOT NULL"
+    " WHERE r.rolname = CURRENT_USER)"
 )
 # Privileges of the current user, membership and PUBLIC included.
 # has_any_column_privilege is true for a table-level grant or a grant on any column; it
@@ -144,6 +184,34 @@ _FORBIDDEN_PRIVILEGES = (
 _MAINTAIN_FROM_VERSION = 170000
 _PRIVILEGE_MAINTAIN = (
     "SELECT pg_catalog.has_table_privilege('tracechain.tracechain_entries', 'MAINTAIN')"
+)
+# Every role the session user is a member of (pg_has_role MEMBER: direct or indirect,
+# with or without INHERIT or SET), the session user included: whether it is a
+# superuser and whether it holds a privilege other than SELECT on the table.
+_MEMBER_ROLES_COLUMNS = (
+    "SELECT r.rolsuper,"
+    " pg_catalog.has_any_column_privilege(r.oid, 'tracechain.tracechain_entries',"
+    " 'INSERT'),"
+    " pg_catalog.has_any_column_privilege(r.oid, 'tracechain.tracechain_entries',"
+    " 'UPDATE'),"
+    " pg_catalog.has_any_column_privilege(r.oid, 'tracechain.tracechain_entries',"
+    " 'REFERENCES'),"
+    " pg_catalog.has_table_privilege(r.oid, 'tracechain.tracechain_entries',"
+    " 'DELETE'),"
+    " pg_catalog.has_table_privilege(r.oid, 'tracechain.tracechain_entries',"
+    " 'TRUNCATE'),"
+    " pg_catalog.has_table_privilege(r.oid, 'tracechain.tracechain_entries',"
+    " 'TRIGGER')"
+)
+_MEMBER_ROLES_FROM = (
+    " FROM pg_catalog.pg_roles AS r"
+    " WHERE pg_catalog.pg_has_role(SESSION_USER, r.oid, 'MEMBER')"
+)
+_MEMBER_ROLES = _MEMBER_ROLES_COLUMNS + _MEMBER_ROLES_FROM
+_MEMBER_ROLES_WITH_MAINTAIN = (
+    _MEMBER_ROLES_COLUMNS
+    + ", pg_catalog.has_table_privilege(r.oid, 'tracechain.tracechain_entries',"
+    " 'MAINTAIN')" + _MEMBER_ROLES_FROM
 )
 
 # Protection check (D88, D108). Every query is pg_catalog-qualified and takes its
@@ -184,14 +252,56 @@ _FUNCTION_BODY = re.compile(
     re.DOTALL,
 )
 _TABLE_QUERY = (
-    "SELECT c.oid, c.relkind::pg_catalog.text, c.relpersistence::pg_catalog.text"
+    "SELECT c.oid, c.relkind::pg_catalog.text, c.relpersistence::pg_catalog.text,"
+    " c.relispartition"
     " FROM pg_catalog.pg_class AS c"
     " JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace"
     " WHERE n.nspname = 'tracechain' AND c.relname = 'tracechain_entries'"
 )
+# As step 4 of schema_v1.sql: a parent table (statements on it reach the rows of the
+# table without its statement-level triggers) or a child table.
+_INHERITS_QUERY = (
+    "SELECT"
+    " pg_catalog.count(*) FILTER (WHERE i.inhrelid = %s::pg_catalog.oid)"
+    "::pg_catalog.int8,"
+    " pg_catalog.count(*) FILTER (WHERE i.inhparent = %s::pg_catalog.oid)"
+    "::pg_catalog.int8"
+    " FROM pg_catalog.pg_inherits AS i"
+    " WHERE i.inhrelid = %s::pg_catalog.oid OR i.inhparent = %s::pg_catalog.oid"
+)
 _ROLE_EXISTS = (
     "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles AS r"
     " WHERE r.rolname = %s::pg_catalog.name)"
+)
+# As step 1 of schema_v1.sql.
+_ROLE_ATTRIBUTES = (
+    "SUPERUSER",
+    "BYPASSRLS",
+    "LOGIN",
+    "CREATEROLE",
+    "CREATEDB",
+    "REPLICATION",
+)
+_ROLE_ATTRIBUTES_QUERY = (
+    "SELECT r.rolsuper, r.rolbypassrls, r.rolcanlogin, r.rolcreaterole,"
+    " r.rolcreatedb, r.rolreplication"
+    " FROM pg_catalog.pg_roles AS r WHERE r.rolname = %s::pg_catalog.name"
+)
+# Members of tracechain_owner: a member can act as the owner of the schema, the table
+# and the trigger function.
+_OWNER_MEMBERS_QUERY = (
+    "SELECT pg_catalog.count(*)::pg_catalog.int8 FROM pg_catalog.pg_auth_members AS a"
+    " JOIN pg_catalog.pg_roles AS g ON g.oid = a.roleid"
+    " WHERE g.rolname = %s::pg_catalog.name"
+)
+# Functions and procedures of any schema owned by tracechain_owner, except the trigger
+# function: a SECURITY DEFINER one runs with the rights of the owner.
+_OWNER_FUNCTIONS_QUERY = (
+    "SELECT p.oid::pg_catalog.regprocedure::pg_catalog.text"
+    " FROM pg_catalog.pg_proc AS p"
+    " JOIN pg_catalog.pg_roles AS o ON o.oid = p.proowner"
+    " WHERE o.rolname = %s::pg_catalog.name AND p.oid <> %s::pg_catalog.oid"
+    " ORDER BY 1"
 )
 # to_regprocedure gives NULL for a missing function, where ::regprocedure raises.
 _FUNCTION_OID = (
@@ -208,7 +318,6 @@ _TRIGGER_QUERY = (
     " FROM pg_catalog.pg_trigger AS t"
     " WHERE t.tgrelid = %s::pg_catalog.oid AND t.tgname = %s::pg_catalog.name"
 )
-_SERVER_VERSION = "SELECT pg_catalog.current_setting('server_version_num')"
 # has_table_privilege: granted on the table; has_any_column_privilege: on the table or
 # on at least one column. Both count memberships with INHERIT and PUBLIC.
 _PRIVILEGE_TABLE = (
@@ -264,9 +373,10 @@ _Cursor = psycopg.Cursor[tuple[object, ...]]
 class VerifyError(Exception):
     """``verify`` could not run to its end (exit code 2 of B7).
 
-    ``step`` names the step that failed (``connect``, ``configure``, ``role_check``,
-    ``protections``, ``read_chain``); ``detail`` gives the exception type or the
-    reason. Neither ever holds the conninfo, the driver text or a field value.
+    ``step`` names the step that failed (``connect``, ``configure``, ``protections``,
+    ``role_check``, ``read_chain``, in the order they run); ``detail`` gives the
+    exception type or the reason. Neither ever holds the conninfo, the driver text or
+    a field value.
     """
 
     step: str
@@ -401,33 +511,35 @@ def check_rows(rows: Iterable[Sequence[object]]) -> Valid | Anomaly:
     return Valid(count, previous_seq, previous_hash)
 
 
-def _check_session_role(conn: _Connection) -> str | None:
+def _check_session_role(conn: _Connection, version: int) -> str | None:
     """Return why the session role is refused (D107), or ``None`` if it is accepted.
 
-    When the table does not exist no privilege can be held on it: the privilege part is
-    skipped and the missing table is left to the protection check.
+    Run after the protection check, so the table exists (and the lock taken by
+    ``_run`` keeps it). ``version`` is ``server_version_num``: ``MAINTAIN`` is checked
+    from PostgreSQL 17. Refused: a superuser session or current user; a current user
+    without table-level ``SELECT`` or with any other table privilege; a role the
+    session user is a member of (``MEMBER``, so with or without ``INHERIT`` or
+    ``SET``) that is a superuser or holds a privilege other than ``SELECT``. Role
+    names are never put in the reason: a login name can name a person.
     """
     session = conn.execute(_READ_SESSION).fetchone()
-    if session is None or len(session) != 5:
+    if session is None or len(session) != 3:
         return "session role not readable"
-    is_superuser, session_super, current_super, version, table_exists = session
+    is_superuser, session_super, current_super = session
     if (
         is_superuser != "off"
         or session_super is not False
         or current_super is not False
     ):
         return "the session role is not a read-only role (superuser)"
-    if type(version) is not str or not version.isascii() or not version.isdigit():
-        return "server version not readable"
-    if table_exists is not True:
-        return None if table_exists is False else "table existence not readable"
 
+    with_maintain = version >= _MAINTAIN_FROM_VERSION
     privileges = conn.execute(_PRIVILEGES).fetchone()
     if privileges is None or len(privileges) != 1 + len(_FORBIDDEN_PRIVILEGES):
         return "privileges not readable"
     held = list(privileges)
     names = ["SELECT", *_FORBIDDEN_PRIVILEGES]
-    if int(version) >= _MAINTAIN_FROM_VERSION:
+    if with_maintain:
         maintain = conn.execute(_PRIVILEGE_MAINTAIN).fetchone()
         if maintain is None or len(maintain) != 1:
             return "privileges not readable"
@@ -440,6 +552,27 @@ def _check_session_role(conn: _Connection) -> str | None:
     extra = [name for name, value in zip(names[1:], held[1:], strict=True) if value]
     if extra:
         return f"the session role is not a read-only role (has {', '.join(extra)})"
+
+    members = conn.execute(
+        _MEMBER_ROLES_WITH_MAINTAIN if with_maintain else _MEMBER_ROLES
+    ).fetchall()
+    # The session user is always a member of itself: no row means a broken answer.
+    if not members or any(len(row) != len(names) for row in members):
+        return "memberships not readable"
+    if any(type(value) is not bool for row in members for value in row):
+        return "memberships not readable"
+    if any(row[0] for row in members):
+        return "the session role is not a read-only role (member of a superuser role)"
+    held_by_members = [
+        name
+        for index, name in enumerate(names[1:], start=1)
+        if any(row[index] for row in members)
+    ]
+    if held_by_members:
+        return (
+            "the session role is not a read-only role (member of a role that has"
+            f" {', '.join(held_by_members)})"
+        )
     return None
 
 
@@ -509,21 +642,88 @@ def expected_function_body() -> str:
     return bodies[0]
 
 
+_TABLE_EXPECTED = "permanent ordinary table, not a partition"
+
+
+def _table_missing() -> Anomaly:
+    return _missing(_TABLE_PROTECTION, _TABLE_EXPECTED, "missing")
+
+
 def _check_table(cur: _Cursor) -> int | Anomaly:
-    row = _fetch_one(cur, _TABLE_QUERY, (), 3, "table")
+    row = _fetch_one(cur, _TABLE_QUERY, (), 4, "table")
     if row is None:
-        return _missing(_TABLE_PROTECTION, "permanent ordinary table", "missing")
-    table_oid, relkind, relpersistence = row
+        return _table_missing()
+    table_oid, relkind, relpersistence, partition = row
     if type(table_oid) is not int:
         raise _unreadable("table")
-    if relkind != "r" or relpersistence != "p":
+    is_partition = _bool(partition, "table")
+    if relkind != "r" or relpersistence != "p" or is_partition:
         return _missing(
             _TABLE_PROTECTION,
-            "permanent ordinary table",
+            _TABLE_EXPECTED,
             f"relkind {_printable(relkind)},"
-            f" relpersistence {_printable(relpersistence)}",
+            f" relpersistence {_printable(relpersistence)},"
+            f" partition {'yes' if is_partition else 'no'}",
+        )
+    params = (table_oid,) * 4
+    row = _fetch_one(cur, _INHERITS_QUERY, params, 2, "inheritance")
+    if row is None:
+        raise _unreadable("inheritance")
+    parents, children = row
+    if type(parents) is not int or type(children) is not int:
+        raise _unreadable("inheritance")
+    if parents or children:
+        return _missing(
+            _TABLE_PROTECTION,
+            "no parent or child table",
+            f"parents {parents}, children {children}",
         )
     return table_oid
+
+
+def _check_role_attributes(cur: _Cursor) -> Anomaly | None:
+    """None of the three roles has an attribute refused by step 1 of schema_v1.sql."""
+    for role in _ROLES:
+        row = _fetch_one(
+            cur, _ROLE_ATTRIBUTES_QUERY, (role,), len(_ROLE_ATTRIBUTES), "roles"
+        )
+        if row is None:
+            raise _unreadable("roles")
+        held = [
+            name
+            for name, value in zip(_ROLE_ATTRIBUTES, row, strict=True)
+            if _bool(value, "roles")
+        ]
+        if held:
+            return _missing(
+                f"attributes of {role}",
+                "none of " + ", ".join(_ROLE_ATTRIBUTES),
+                _names(held),
+            )
+    return None
+
+
+def _check_owner(cur: _Cursor, function_oid: int) -> Anomaly | None:
+    """``tracechain_owner`` has no member and owns no other function or procedure.
+
+    The members are counted, never named: a login name can name a person.
+    """
+    row = _fetch_one(cur, _OWNER_MEMBERS_QUERY, (_OWNER,), 1, "owner members")
+    count = row[0] if row is not None else None
+    if type(count) is not int:
+        raise _unreadable("owner members")
+    if count:
+        return _missing(f"members of {_OWNER}", "none", f"{count} member(s)")
+    functions = _fetch_names(
+        cur, _OWNER_FUNCTIONS_QUERY, (_OWNER, function_oid), "owner functions"
+    )
+    if functions:
+        return _missing(
+            f"functions owned by {_OWNER}",
+            f"only {_REFUSE_FUNCTION}",
+            _names(functions),
+        )
+    return None
 
 
 def _trigger_state(row: tuple[object, ...], function_oid: int) -> tuple[int, str]:
@@ -632,17 +832,21 @@ def _check_function(cur: _Cursor, function_oid: int, body: str) -> Anomaly | Non
     return None
 
 
-def _check_protections(cur: _Cursor) -> Anomaly | None:
+def _check_protections(cur: _Cursor, version: int) -> Anomaly | None:
     """Check the protections of the log through the catalogue (B7, D88, D108).
 
     Returns the first missing protection as a ``PROTECTION_MISSING`` anomaly (``seq``
     ``None``, ``expected`` starting with the name of the protection), or ``None`` when
-    every protection is in place. Fixed order (plan of s04, "Protection check"):
+    every protection is in place. ``version`` is ``server_version_num``, read once by
+    ``_run``. Fixed order (plan of s04, "Protection check"):
 
-    1. the table is a permanent ordinary table;
-    2. the roles ``tracechain_owner``, ``tracechain_writer``, ``tracechain_reader`` and
-       the function ``tracechain.tracechain_refuse_change()`` exist (before any
-       privilege function or ``regprocedure``, which would raise);
+    1. the table is a permanent ordinary table, not a partition, with no parent and
+       no child table (``pg_inherits``, as step 4 of ``schema_v1.sql``);
+    2. the roles ``tracechain_owner``, ``tracechain_writer``, ``tracechain_reader``
+       exist, none has ``SUPERUSER``, ``BYPASSRLS``, ``LOGIN``, ``CREATEROLE``,
+       ``CREATEDB`` or ``REPLICATION`` (as step 1 of ``schema_v1.sql``), and the
+       function ``tracechain.tracechain_refuse_change()`` exists (before any privilege
+       function or ``regprocedure``, which would raise);
     3. each of the three triggers has exactly its definition: ``tgtype``, no column
        list, no ``WHEN``, not internal, no argument, the function above, mode ``A``;
     4. ``tracechain_writer`` holds exactly ``INSERT`` and ``SELECT``,
@@ -652,12 +856,14 @@ def _check_protections(cur: _Cursor) -> Anomaly | None:
     5. the function: owner ``tracechain_owner``, ``plpgsql``, ``SECURITY INVOKER``,
        ``search_path=pg_catalog, pg_temp``, body equal to the one of ``schema_sql()``;
     6. row level security neither enabled nor forced;
-    7. the three roles are members of no role;
+    7. the three roles are members of no role; ``tracechain_owner`` has no member and
+       owns no function or procedure, in any schema, other than the trigger function;
     8. no rule on the table and no non-internal trigger other than the three.
 
     Catalogue names are escaped to printable ASCII; the function body and its settings
-    are never printed. Raises ``VerifyError`` when the expected body cannot be read
-    from ``schema_sql()`` or the catalogue answers in an unexpected form.
+    are never printed, nor the names of the members of ``tracechain_owner``. Raises
+    ``VerifyError`` when the expected body cannot be read from ``schema_sql()`` or the
+    catalogue answers in an unexpected form.
     """
     body = expected_function_body()
 
@@ -670,6 +876,9 @@ def _check_protections(cur: _Cursor) -> Anomaly | None:
         row = _fetch_one(cur, _ROLE_EXISTS, (role,), 1, "roles")
         if row is None or not _bool(row[0], "roles"):
             return _missing(f"role {role}", "exists", "missing")
+    missing = _check_role_attributes(cur)
+    if missing is not None:
+        return missing
 
     row = _fetch_one(cur, _FUNCTION_OID, (), 1, "function")
     if row is None:
@@ -684,11 +893,7 @@ def _check_protections(cur: _Cursor) -> Anomaly | None:
     if missing is not None:
         return missing
 
-    row = _fetch_one(cur, _SERVER_VERSION, (), 1, "server version")
-    version = row[0] if row is not None else None
-    if type(version) is not str or not version.isascii() or not version.isdigit():
-        raise _unreadable("server version")
-    missing = _check_privileges(cur, table_oid, int(version) >= _MAINTAIN_FROM_VERSION)
+    missing = _check_privileges(cur, table_oid, version >= _MAINTAIN_FROM_VERSION)
     if missing is not None:
         return missing
 
@@ -713,6 +918,9 @@ def _check_protections(cur: _Cursor) -> Anomaly | None:
         groups = _fetch_names(cur, _MEMBERSHIPS_QUERY, (role,), "memberships")
         if groups:
             return _missing(f"memberships of {role}", "none", _names(groups))
+    missing = _check_owner(cur, function_oid)
+    if missing is not None:
+        return missing
 
     rules = _fetch_names(cur, _RULES_QUERY, (table_oid,), "rules")
     if rules:
@@ -724,41 +932,83 @@ def _check_protections(cur: _Cursor) -> Anomaly | None:
     return None
 
 
+def _server_version(value: object) -> int | None:
+    """``server_version_num`` as an ``int``, or ``None`` if it is not ASCII digits."""
+    if type(value) is not str or not value.isascii() or not value.isdigit():
+        return None
+    return int(value)
+
+
 def _run(conninfo: str) -> Valid | Anomaly | _Failure:
     """Run the whole check. Never raises an ``Exception``: failures are returned."""
     step = "connect"
     conn: _Connection | None = None
     try:
+        # make_conninfo: the parameters prevail over the same keys of the conninfo.
         conn = psycopg.connect(
-            conninfo, connect_timeout=CONNECT_TIMEOUT_S, autocommit=False
+            make_conninfo(conninfo, **CONNECTION_PARAMETERS), autocommit=False
         )
 
         step = "configure"
         conn.execute(_SET_TRANSACTION)
-        conn.execute(_CONFIGURE, (str(LOCK_TIMEOUT_MS),))
+        for statement in _SET_LOCAL:
+            conn.execute(statement)
+
+        # The lock is the first part of the protection check. None of the statements
+        # above takes the snapshot: it starts with the read back below, after the lock.
+        # A role without any privilege on the table cannot take the lock: the
+        # protections are still checked (a dropped group role is a missing protection),
+        # and the session role check refuses such a role before the chain is read.
+        step = "protections"
+        conn.execute(_SAVEPOINT)
+        missing_table: Anomaly | None = None
+        try:
+            conn.execute(_LOCK)
+        except psycopg.errors.UndefinedTable, psycopg.errors.InvalidSchemaName:
+            missing_table = _table_missing()
+            locked = False
+        except psycopg.errors.InsufficientPrivilege:
+            locked = False
+        else:
+            locked = True
+        if missing_table is not None:
+            return missing_table
+        if not locked:
+            conn.execute(_ROLLBACK_TO_SAVEPOINT)
+
+        step = "configure"
         settings = conn.execute(_READ_SETTINGS).fetchone()
-        if settings != (
+        if settings is None or len(settings) != 6:
+            return _Failure(step, "session settings not applied")
+        if settings[:5] != (
             "pg_catalog, pg_temp",
             str(LOCK_TIMEOUT_MS),
+            str(STATEMENT_TIMEOUT_MS),
             "repeatable read",
             "on",
         ):
             return _Failure(step, "session settings not applied")
+        version = _server_version(settings[5])
+        if version is None:
+            return _Failure(step, "server version not readable")
 
         # B7: the protections are checked first; the session role check (D107) comes
         # after them and before the chain is read.
         step = "protections"
         with conn.cursor() as cur:
-            missing = _check_protections(cur)
+            missing = _check_protections(cur, version)
         if missing is not None:
             return missing
 
         step = "role_check"
-        refusal = _check_session_role(conn)
+        refusal = _check_session_role(conn, version)
         if refusal is not None:
             return _Failure(step, refusal)
 
         step = "read_chain"
+        if not locked:
+            # Not reachable: a role that cannot lock the table has no SELECT on it.
+            return _Failure(step, "table not locked")
         with conn.cursor(name=_CURSOR_NAME, scrollable=False, withhold=False) as chain:
             chain.itersize = FETCH_SIZE
             chain.execute(_CHAIN_QUERY)

@@ -5,11 +5,12 @@ Task start (UTC): 2026-12-24T21:19:03Z.
 
 | Subtask | Level | Status | Commit |
 | --- | --- | --- | --- |
-| ST1 - Streamed chain check | Critical | Done | - |
-| ST2 - Protection check | Critical | Done | - |
-| ST3 - Command, output, exit codes | Critical | Done | - |
-| ST4 - Tampering tests | Critical | Done | - |
-| ST5 - s03 scenarios with verify, TC-32 | Critical | In progress: tests written and green, the two TC-32 mutations not run yet | - |
+| ST1 - Streamed chain check | Critical | Done | 0db8428 |
+| ST2 - Protection check | Critical | Done | ae49b44 |
+| ST3 - Command, output, exit codes | Critical | Done | 3aec5ed |
+| ST4 - Tampering tests | Critical | Done | 6ca7f3f |
+| ST5 - s03 scenarios with verify, TC-32 | Critical | Done; the two TC-32 mutations were not run at the ST5 commit (review.md V1), they were run with the review fixes (below) | a255b16 |
+| Review fixes (security review A to F, code review G) | Critical | Done, not committed yet | - |
 
 ## Mutation checks
 
@@ -30,7 +31,13 @@ One line per mutation: subtask, mutation made by hand, test that failed.
 - ST4: `tamper` without the `ENABLE ALWAYS` restore: the 28 tampering tests of `test_verify_chain.py` (TC-13 to TC-16, TC-20, both cases of `test_tc24_first_and_last_entry_modified`, the 17 cases of `test_tc24_each_column_modified`, the 4 cases of `test_tc25_swap_delete_first_duplicate_last`) failed on the fixture check "the protection triggers were not restored". With that check also removed, the same 28 failed with `ANOMALY type=PROTECTION_MISSING ... mode D` on stdout instead of the expected line. `test_tc24_cases_cover_every_column` tampers nothing and stayed green.
 - ST4: check order swapped in `check_rows` (`HASH_MISMATCH` before `BROKEN_LINK`): `test_tc16_inserted_entry_is_broken_link`, `test_tc24_each_column_modified[prev_hash]` and `test_tc25_swap_delete_first_duplicate_last[swap-40-60]` failed. TC-14 stays green, as expected: entry 51 is unchanged, so its own hash still matches and only its link is broken, whatever the order. In TC-16 and the swap, the row at the reported seq has a seq other than the one it was hashed with, so both checks fail and the order decides.
 - ST4: `seq` check removed: `test_tc15_deleted_entry_is_seq_gap`, `test_tc24_each_column_modified[seq]`, `test_tc25_swap_delete_first_duplicate_last[delete-first]` and `[exact-copy-last-no-keys]` failed.
-- ST5: `fetchall` and client-side cursor mutations not run: running the tests against the mutated `_verify.py` was blocked by the permission system of the session, so they wait for Victor's approval. `_verify.py` is unchanged.
+- ST5: `fetchall` and client-side cursor mutations not run at the ST5 commit: running the tests against the mutated `_verify.py` was blocked by the permission system of the session (review.md V1). Run with the review fixes, see the last lines.
+- Review A: `pg_inherits` check removed (`if parents or children` never true): `test_tc33_missing_protection_is_reported[inherits-from-parent-with-update-granted]` and `[child-table]` failed (`verify` returned `Valid`). `relispartition` check removed: `[attached-as-partition]` failed (the `pg_inherits` check then reports `parents 1, children 0` instead of `partition yes`).
+- Review B: role attributes check removed: `test_tc33_missing_protection_is_reported[owner-login]`, `[writer-superuser]`, `[reader-bypassrls]`, `[writer-createrole]`, `[reader-createdb]` and `[owner-replication]` failed. Members of `tracechain_owner` check removed: `[owner-granted-to-a-login]` failed. Functions owned by `tracechain_owner` check removed: `[security-definer-function-owned-by-owner]` and `[procedure-in-public-owned-by-owner]` failed.
+- Review C: a `SELECT 1` added before the lock (snapshot taken before it): `test_snapshot_starts_after_the_lock` failed (10 entries seen instead of 11).
+- Review D: privilege part of the member roles check removed: `test_reader_login_member_of_a_writing_role_is_refused[writer-set-without-inherit]` and `[pg-write-all-data-without-inherit-or-set]` failed; superuser part removed: `[superuser-role-set-without-inherit]` failed.
+- ST5 (run with the review fixes): rows read by `fetchall`: `test_tc32_verify_100000_entries_in_constant_memory` failed on (a), traced peak 10,801,698 B at 10,000 and 110,990,908 B at 100,000. Client-side cursor iterated row by row: the same test failed on (b), peak RSS 43,945,984 B at 10,000 and 91,406,336 B at 100,000 ((a) passed, as the plan expects).
+- Every mutation was made on a copy and `_verify.py` was restored from it after each run (checked identical).
 
 ## TC-32 measures
 

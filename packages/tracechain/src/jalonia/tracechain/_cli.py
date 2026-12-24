@@ -17,6 +17,10 @@ argument may hold a password typed by mistake, so a usage error prints a fixed m
 and never repeats what was given. Every line is reduced to printable ASCII, so nothing
 printed can drive a terminal.
 
+Output is flushed before the exit code is returned: a line that cannot be written
+(closed pipe, full disk) exits 2, never 0 or 1, and so does a missing ``sys.stdout``
+or ``sys.stderr``.
+
 There is no ``-h`` or ``--help``: with them ``tracechain verify --help`` would exit 0
 without checking anything.
 """
@@ -142,21 +146,55 @@ def _run(argv: list[str] | None) -> int:
     return EXIT_VALID
 
 
+def _discard(stream: object) -> None:
+    """Point the file descriptor of ``stream`` to ``os.devnull``, if it has one.
+
+    After a failed write or flush, what is left in the buffer of the stream would be
+    flushed again when the interpreter exits, fail again, and turn the exit code into
+    120. Writing it to ``os.devnull`` instead lets the exit code stay 2.
+    """
+    with contextlib.suppress(Exception):
+        fileno = getattr(stream, "fileno", None)
+        if callable(fileno):
+            descriptor = fileno()
+            if type(descriptor) is int:
+                null = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    os.dup2(null, descriptor)
+                finally:
+                    os.close(null)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point of the ``tracechain`` command; returns the exit code.
 
     ``argv`` defaults to ``sys.argv[1:]``. The console script passes the returned code
-    to ``sys.exit``.
+    to ``sys.exit``. Without ``sys.stdout`` or ``sys.stderr`` (``None``, as under
+    ``pythonw``), nothing can be reported: exit 2. Both streams are flushed before the
+    code is returned; a failed write or flush exits 2, whatever the result.
     """
+    if sys.stdout is None or sys.stderr is None:
+        return EXIT_ERROR
     unexpected = "Exception"
     try:
-        return _run(argv)
+        code = _run(argv)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        return code
     except Exception as error:
         # Last resort (rule 3): never 0. Only the type name is kept, the message may
         # repeat the conninfo.
         unexpected = type(error).__name__
+    # A stdout that still cannot be flushed holds a line that did not reach it.
+    try:
+        sys.stdout.flush()
+    except Exception:
+        _discard(sys.stdout)
     # A failure to print the error must not turn into a traceback, whose exit code 1
     # would read as an anomaly.
-    with contextlib.suppress(Exception):
+    try:
         _error("unexpected", unexpected)
+        sys.stderr.flush()
+    except Exception:
+        _discard(sys.stderr)
     return EXIT_ERROR
