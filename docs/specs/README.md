@@ -10,5 +10,6 @@ Updated by the orchestration at every PR. The code-reviewer checks that this fil
 | tracechain/s03-storage-and-append | Spec written | - | To decide at plan review | - |
 | tracechain/s04-verify | Spec written | - | To decide at plan review | - |
 | tracechain/s05-example-and-docs | Spec written | - | To decide at plan review | - |
+| ci/docs-only-skip (no spec) | In review | `ci/docs-only-skip/plan.md` | No | - |
 
 Statuses: Spec written, Plan in review, Plan validated, In progress, In review, Done.

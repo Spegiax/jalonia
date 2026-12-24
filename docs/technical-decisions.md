@@ -80,6 +80,7 @@ Statuts : « active » = acté dans la vision long terme. « repoussée en V2 »
 | D93 | 2026-12-23 | Jalonia | Licences autorisées : MIT, BSD-2-Clause, BSD-3-Clause, Apache-2.0, ISC, PSF-2.0, MPL-2.0, LGPL-2.1 et LGPL-3.0 (only et or-later). Refus par défaut : un OR qui contient GPL ou AGPL échoue, une expression de licence inconnue échoue, un texte libre de licence non reconnu échoue, une exception ne lève jamais un GPL ou AGPL | Aucune GPL (D64), rien de silencieux | active |
 | D94 | 2026-12-23 | Jalonia | Outil de construction des paquets : uv_build | Vient de uv, déjà utilisé, aucun outil de plus | active |
 | D95 | 2026-12-24 | Jalonia | Claude Code ne s'arrête que pour la validation du plan et la PR, sauf choix fonctionnel, dépendance hors plan, changement de périmètre, règle non négociable, étape irréversible ou blocage ; les autres choix réversibles sont notés dans review.md de la spec (ce qui a été choisi, pourquoi, comment revenir en arrière) | Moins d'interruptions pour Victor, choix tracés et réversibles | active |
+| D100 | 2026-12-24 | Jalonia | La CI ne se lance pas quand tous les fichiers modifiés sont de la documentation (docs/** ou *.md), par paths-ignore de GitHub ; tout autre fichier lance la CI complète | Économiser les runners, surtout macOS ; solution native sans code | active |
 
 ## Points ouverts
 
