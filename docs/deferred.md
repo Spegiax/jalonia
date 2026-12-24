@@ -10,5 +10,5 @@ Ideas kept out of the current version. No design work on them before the current
 | If required status checks are added on `develop`, replace `paths-ignore` with a filter job (otherwise a documentation-only PR stays pending) | D100 | 2026-12-24 |
 | After an `AppendOutcomeUnknownError`, look up the built `entry_hash` to tell whether the entry was written | s03 plan Q-4, D104 | 2026-12-24 |
 | Configurable advisory lock key, several journals per database | s03 plan Q-5, D105 | 2026-12-24 |
-| `verify` protection check, rest of the s03 list: structure of the table (columns, types, keys), privileges of roles other than the three, ownership of the schema and the table, event triggers, memberships of the login accounts other than the session of `verify` | s04 plan Q-3, D108 | 2026-12-24 |
+| `verify` protection check, rest of the s03 list: structure of the table (columns, types, keys), privileges of roles other than the three, event triggers, memberships of the login accounts other than the session of `verify` | s04 plan Q-3, D108 | 2026-12-24 |
 | `verify` checks the B1, B3 and B4 rules of format 1 on each row (new anomaly type, contract change) | s04 security review, review.md V6 | 2026-12-24 |

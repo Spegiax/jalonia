@@ -37,6 +37,7 @@ One line per mutation: subtask, mutation made by hand, test that failed.
 - Review C: a `SELECT 1` added before the lock (snapshot taken before it): `test_snapshot_starts_after_the_lock` failed (10 entries seen instead of 11).
 - Review D: privilege part of the member roles check removed: `test_reader_login_member_of_a_writing_role_is_refused[writer-set-without-inherit]` and `[pg-write-all-data-without-inherit-or-set]` failed; superuser part removed: `[superuser-role-set-without-inherit]` failed.
 - ST5 (run with the review fixes): rows read by `fetchall`: `test_tc32_verify_100000_entries_in_constant_memory` failed on (a), traced peak 10,801,698 B at 10,000 and 110,990,908 B at 100,000. Client-side cursor iterated row by row: the same test failed on (b), peak RSS 43,945,984 B at 10,000 and 91,406,336 B at 100,000 ((a) passed, as the plan expects).
+- Second security pass: ownership check removed (owner of the table and of the schema never compared): `test_tc33_missing_protection_is_reported[table-owned-by-a-writer-login]` and `[schema-owned-by-a-writer-login]` failed (`verify` returned `Valid`). `WrongObjectType` handler of the lock removed: `[table-replaced-by-a-sequence]` and `[table-replaced-by-an-index]` failed with `VerifyError` step `protections`, `WrongObjectType` (exit 2 instead of 1).
 - Every mutation was made on a copy and `_verify.py` was restored from it after each run (checked identical).
 
 ## TC-32 measures

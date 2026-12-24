@@ -13,7 +13,8 @@ interface.
    statements takes the snapshot, so the snapshot starts after the lock is granted:
    a transaction holding a conflicting lock (``DROP TABLE``, most ``ALTER TABLE``
    forms) has ended, and the table cannot be dropped or rewritten during the run. A
-   missing table or schema at the lock is a ``PROTECTION_MISSING`` for the table. A
+   missing table or schema, or a relation LOCK refuses (a sequence, an index), at the
+   lock is a ``PROTECTION_MISSING`` for the table. A
    role without any privilege on the table cannot take the lock: it is rolled back to
    a savepoint, the protections are still checked, and step 3 refuses the role, so the
    chain is never read without the lock. The settings and ``server_version_num`` are
@@ -286,6 +287,14 @@ _ROLE_ATTRIBUTES_QUERY = (
     "SELECT r.rolsuper, r.rolbypassrls, r.rolcanlogin, r.rolcreaterole,"
     " r.rolcreatedb, r.rolreplication"
     " FROM pg_catalog.pg_roles AS r WHERE r.rolname = %s::pg_catalog.name"
+)
+# Owners of the table and of its schema, compared with tracechain_owner.
+_OWNERSHIP_QUERY = (
+    "SELECT c.relowner = o.oid, n.nspowner = o.oid"
+    " FROM pg_catalog.pg_class AS c"
+    " JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace"
+    " JOIN pg_catalog.pg_roles AS o ON o.rolname = %s::pg_catalog.name"
+    " WHERE c.oid = %s::pg_catalog.oid"
 )
 # Members of tracechain_owner: a member can act as the owner of the schema, the table
 # and the trigger function.
@@ -703,6 +712,23 @@ def _check_role_attributes(cur: _Cursor) -> Anomaly | None:
     return None
 
 
+def _check_ownership(cur: _Cursor, table_oid: int) -> Anomaly | None:
+    """The table and the schema ``tracechain`` are owned by ``tracechain_owner``.
+
+    As step 1 of schema_v1.sql. The role found is never named: it can be a login.
+    """
+    row = _fetch_one(cur, _OWNERSHIP_QUERY, (_OWNER, table_oid), 2, "ownership")
+    if row is None:
+        raise _unreadable("ownership")
+    for protection, owned in (
+        (f"owner of {_TABLE_PROTECTION}", row[0]),
+        ("owner of schema tracechain", row[1]),
+    ):
+        if not _bool(owned, "ownership"):
+            return _missing(protection, _OWNER, "another role")
+    return None
+
+
 def _check_owner(cur: _Cursor, function_oid: int) -> Anomaly | None:
     """``tracechain_owner`` has no member and owns no other function or procedure.
 
@@ -844,7 +870,8 @@ def _check_protections(cur: _Cursor, version: int) -> Anomaly | None:
        no child table (``pg_inherits``, as step 4 of ``schema_v1.sql``);
     2. the roles ``tracechain_owner``, ``tracechain_writer``, ``tracechain_reader``
        exist, none has ``SUPERUSER``, ``BYPASSRLS``, ``LOGIN``, ``CREATEROLE``,
-       ``CREATEDB`` or ``REPLICATION`` (as step 1 of ``schema_v1.sql``), and the
+       ``CREATEDB`` or ``REPLICATION`` (as step 1 of ``schema_v1.sql``), the table and
+       the schema ``tracechain`` are owned by ``tracechain_owner``, and the
        function ``tracechain.tracechain_refuse_change()`` exists (before any privilege
        function or ``regprocedure``, which would raise);
     3. each of the three triggers has exactly its definition: ``tgtype``, no column
@@ -877,6 +904,9 @@ def _check_protections(cur: _Cursor, version: int) -> Anomaly | None:
         if row is None or not _bool(row[0], "roles"):
             return _missing(f"role {role}", "exists", "missing")
     missing = _check_role_attributes(cur)
+    if missing is not None:
+        return missing
+    missing = _check_ownership(cur, table_oid)
     if missing is not None:
         return missing
 
@@ -966,6 +996,12 @@ def _run(conninfo: str) -> Valid | Anomaly | _Failure:
             conn.execute(_LOCK)
         except psycopg.errors.UndefinedTable, psycopg.errors.InvalidSchemaName:
             missing_table = _table_missing()
+            locked = False
+        except psycopg.errors.WrongObjectType:
+            # The name is a sequence, an index or another relation LOCK refuses.
+            missing_table = _missing(
+                _TABLE_PROTECTION, _TABLE_EXPECTED, "not a table or view"
+            )
             locked = False
         except psycopg.errors.InsufficientPrivilege:
             locked = False

@@ -440,6 +440,57 @@ OTHER_CASES += [
     ),
 ]
 
+# Second security pass: owners of the table and of the schema (as step 1 of
+# schema_v1.sql), given to a login member of the writer; the role found is not named.
+# A relation that LOCK refuses, or a view, in place of the table.
+OWNER_LOGIN = "tracechain_test_owner_login"
+OTHER_CASES += [
+    (
+        "table-owned-by-a-writer-login",
+        [
+            f"CREATE ROLE {OWNER_LOGIN} LOGIN IN ROLE tracechain_writer",
+            f"ALTER TABLE {TABLE} OWNER TO {OWNER_LOGIN}",
+        ],
+        f"owner of table {TABLE}: tracechain_owner",
+        "another role",
+    ),
+    (
+        "schema-owned-by-a-writer-login",
+        [
+            f"CREATE ROLE {OWNER_LOGIN} LOGIN IN ROLE tracechain_writer",
+            f"ALTER SCHEMA tracechain OWNER TO {OWNER_LOGIN}",
+        ],
+        "owner of schema tracechain: tracechain_owner",
+        "another role",
+    ),
+    (
+        "table-replaced-by-a-sequence",
+        [f"DROP TABLE {TABLE}", f"CREATE SEQUENCE {TABLE}"],
+        f"table {TABLE}: permanent ordinary table, not a partition",
+        "not a table or view",
+    ),
+    (
+        "table-replaced-by-an-index",
+        [
+            f"DROP TABLE {TABLE}",
+            "CREATE TABLE tracechain.tracechain_test_other (seq bigint)",
+            "CREATE INDEX tracechain_entries ON tracechain.tracechain_test_other (seq)",
+        ],
+        f"table {TABLE}: permanent ordinary table, not a partition",
+        "not a table or view",
+    ),
+    (
+        "table-replaced-by-a-view",
+        [
+            f"DROP TABLE {TABLE}",
+            f"CREATE VIEW {TABLE} AS SELECT 1 AS seq",
+            f"GRANT SELECT ON {TABLE} TO tracechain_reader",
+        ],
+        f"table {TABLE}: permanent ordinary table, not a partition",
+        "relkind v",
+    ),
+]
+
 # Security review F. A trigger function in LANGUAGE sql cannot be created
 # (PostgreSQL: SQL functions cannot return type trigger), so the language is changed
 # in pg_proc directly, as a superuser can.
