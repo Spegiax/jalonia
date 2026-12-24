@@ -4,7 +4,7 @@ Spec: `docs/specs/tracechain/s02-format-and-hash/spec.md`. Contract: `docs/specs
 Task start (UTC, D76): 2026-12-24T10:48:55Z.
 Branch: `feature/tracechain-s02-format-and-hash`, from `develop`. PR to `develop`, no merge.
 
-Status: in review (waiting for Victor's approval). Choices made by the orchestration: `review.md` in this folder (D95).
+Status: approved by Victor on 2026-12-24 with the recommendations of V-1 to V-4: V-1 recorded as D96, V-2 as D97, V-3 as D98, V-4 security review yes. Progress: `progress.md` in this folder. Choices made by the orchestration: `review.md` in this folder (D95).
 
 ## Context
 
@@ -149,7 +149,7 @@ Known errors to apply (`.claude/ERRORS.md`): E01, any `git diff`, `cat` or `curl
 - **V-3 W3C ids.** W3C Trace Context makes all-zero `trace_id` and `span_id` invalid. Proposed: refused, also for `parent_span_id`, which is also required in lower case (the contract says "16 hexadecimal characters" without "lowercase" for it). Not checked: `parent_span_id` equal to `span_id` (trace structure, left to later). Recommendation: as proposed.
 - **V-4 Security review.** Proposed: yes (see below).
 
-## Security review: yes (to approve, V-4)
+## Security review: yes (approved, V-4)
 
 Reason: s02 defines what the hash covers and how it is computed; a canonicalisation or hashing bug breaks the integrity proof that V1 exists for (D58). Validation is the only barrier against personal data in the log (D73, D87), and its input comes from callers that may be compromised (rule 4).
 
