@@ -1,0 +1,54 @@
+[project]
+name = "jalonia-workspace"
+version = "0.0.0"
+description = "Workspace root of the Jalonia repository. Not published."
+requires-python = "==3.14.*"
+dependencies = ["jalonia-tracechain"]
+
+[tool.uv]
+# The root is never built or installed as a package; it only holds the workspace and the dev tools.
+package = false
+required-version = "==0.13.17"
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+jalonia-tracechain = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.8",
+    "mypy>=2.5.0",
+    "pytest>=9.2.0",
+    "psycopg[binary]>=3.3.11",
+]
+
+[tool.ruff]
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "PT", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+# Assertions are the test mechanism; S101 is ignored in every tests folder only.
+"**/tests/**" = ["S101"]
+
+[tool.mypy]
+strict = true
+python_version = "3.14"
+warn_unreachable = true
+mypy_path = "packages/tracechain/src"
+explicit_package_bases = true
+
+[tool.pytest.ini_options]
+testpaths = ["packages", "tests"]
+pythonpath = ["scripts"]
+# --import-mode=importlib: test folders have no __init__.py; keep test file names unique.
+# Never --showlocals or -l: they print variable values, which may hold secrets.
+addopts = "--strict-markers --strict-config -ra --import-mode=importlib"
+xfail_strict = true
+markers = [
+    "slow: slow tests (concurrency, kills, restarts, 100,000 entries)",
+    "db: tests that need the PostgreSQL named by TRACECHAIN_TEST_DSN",
+]

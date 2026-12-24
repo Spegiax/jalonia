@@ -1,0 +1,24 @@
+# PostgreSQL for the tests of jalonia-tracechain (s01).
+# Test data only: no volume, the database is recreated on every start.
+# No tracechain role here: s03 creates the roles and grants.
+# Run from the repository root:
+#   docker compose -f deploy/docker-compose.yml up -d postgres
+# The password is read from deploy/.env (copy deploy/.env.example, never commit it).
+
+services:
+  postgres:
+    # Same reference as the PostgreSQL service of .github/workflows/ci.yml.
+    image: postgres:18.7-trixie@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+      POSTGRES_DB: tracechain_test
+    ports:
+      # Loopback only: the database is not reachable from the network.
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d tracechain_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+    restart: "no"

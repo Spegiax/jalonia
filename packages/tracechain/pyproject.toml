@@ -1,0 +1,13 @@
+[project]
+name = "jalonia-tracechain"
+version = "0.0.0"
+description = "Tamper-evident action log for AI deployments (Jalonia, tracechain)."
+requires-python = "==3.14.*"
+dependencies = ["psycopg>=3.3.11"]
+
+[build-system]
+requires = ["uv_build>=0.13.17,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "jalonia.tracechain"

@@ -1,0 +1,5 @@
+# Input of pip-audit.txt: the pip-audit version used by the audit job of ci.yml.
+# To update: change the version below, then regenerate the hashed file from the repository root with
+#   uv pip compile .github/requirements/pip-audit.in --universal --python-version 3.14 --generate-hashes -o .github/requirements/pip-audit.txt
+# and review the diff of pip-audit.txt (every new version and hash) before committing both files.
+pip-audit==2.10.1

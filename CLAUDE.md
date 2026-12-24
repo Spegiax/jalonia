@@ -34,7 +34,7 @@ tracechain V1 only (D56, D58). Contract: `docs/specs/tracechain/contract-v1.md`,
 | Type check | `uv run mypy --strict -p jalonia.tracechain` |
 | Tests (fast) | `uv run pytest -m "not slow"` |
 | Tests (slow: concurrency, kills, restarts, 100,000 entries) | `uv run pytest -m slow` |
-| Dependency audit | `uvx pip-audit==<version>` over the requirements exported from `uv.lock`; version pinned in the s01 plan. Stable tools only: no uv preview feature |
+| Dependency audit | pip-audit installed with `--require-hashes` from `.github/requirements/pip-audit.txt`, run over the requirements exported from `uv.lock` (see the `audit` job of `.github/workflows/ci.yml`). Stable tools only: no uv preview feature |
 | Licence check | The CI job defined in the tracechain V1 plan (fails on GPL or AGPL, allows LGPL per D86) |
 | Test database | `docker compose -f deploy/docker-compose.yml up -d postgres`; tests read `TRACECHAIN_TEST_DSN` |
 
@@ -69,10 +69,12 @@ Tests that prove an integrity or security property run against the real PostgreS
 
 - Base branch: `develop`. One branch per task: `feature/<brick>-<task>`, created from `develop`.
 - PRs target `develop`. Never push to `main` or `develop`, never merge, never `push --force`. `main` only receives releases, merged by Victor.
+- No co-author line, no AI or tool attribution, in commits, PRs, comments or files.
 
 ## Workflow
 
 1. The main session (architect) reads the contract and the spec, and writes `plan.md`: subtasks, level of each, test of each test case of the spec, and a line "Security review: yes/no" with its reason. Use as a reminder, not a rule: dependencies, CI, Docker, SQL, roles, trust boundaries.
+   The orchestration may edit a spec only to apply a decision Victor has made, citing it in the commit and the PR. Any other change to a spec or a contract is proposed to Victor first.
 2. **plan-reviewer** reviews the plan. The architect then presents plan and review to Victor and waits for his approval, including the security review decision, which Victor makes case by case.
 3. Each subtask goes to the implementer of its level (below). Sub-agents never commit.
 4. After each subtask, the orchestration runs lint, format check, type check and fast tests, then commits.
@@ -83,15 +85,17 @@ Tests that prove an integrity or security property run against the real PostgreS
 
 | Level | Agent | In this project |
 | --- | --- | --- |
-| Critical | impl-critique | Canonical form and hashing; validation of entries; append with lock; SQL schema, roles and triggers; `verify` core; tampering, concurrency and crash tests; anything touching a trust boundary |
-| Standard | impl-standard | CLI wrapper of `verify` (arguments, output); examples; GitHub Actions workflows; licence check |
+| Critical | impl-critique | Canonical form and hashing; validation of entries; append with lock; SQL schema, roles and triggers; `verify` core; tampering, concurrency and crash tests; licence check; anything touching a trust boundary |
+| Standard | impl-standard | CLI wrapper of `verify` (arguments, output); examples; GitHub Actions workflows |
 | Simple | impl-simple | `pyproject.toml` and uv workspace; ruff, pytest and mypy settings; docker compose PostgreSQL without roles; `.env.example`; documentation skeletons |
+
+Rule: a subtask whose bug could let a check, a test or a protection pass silently is Critical, whatever the table says. Every plan states, for each subtask, how a bug in it would show.
 
 When unsure, take the higher level.
 
 ## What every PR states
 
-- Claude Code's time: the orchestration records the UTC time when it starts the task and when it opens the PR (`date -u`), and writes both times and the duration (D76).
+- Orchestration time: the orchestration records the UTC time when it starts the task and when it opens the PR (`date -u`), and writes both times and the duration (D76).
 - Victor's time: an empty line "Victor's time:" that he fills in.
 - Each test case of the spec and the test that proves it.
 - The verdict of code-reviewer, and of security-reviewer when it ran.

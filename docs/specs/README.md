@@ -5,7 +5,7 @@ Updated by the orchestration at every PR. The code-reviewer checks that this fil
 | Spec | Status | Plan | Security review | Last PR |
 | --- | --- | --- | --- | --- |
 | tracechain/contract-v1 (contract) | Validated | - | - | - |
-| tracechain/s01-foundations | Spec written | - | To decide at plan review | - |
+| tracechain/s01-foundations | In review | `tracechain/s01-foundations/plan.md` | Yes | #3 |
 | tracechain/s02-format-and-hash | Spec written | - | To decide at plan review | - |
 | tracechain/s03-storage-and-append | Spec written | - | To decide at plan review | - |
 | tracechain/s04-verify | Spec written | - | To decide at plan review | - |

@@ -1,0 +1,225 @@
+# CI of the Jalonia repository (s01). Each check has its own job, or its own step with
+# `if: ${{ !cancelled() }}` in the macos job: one failure never hides another.
+# Never pull_request_target. Actions are pinned by commit SHA (tests/test_pins.py).
+name: ci
+
+on:
+  pull_request:
+    branches: [develop]
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+# every uv command refuses an out-of-date lock, so no step after a failed sync can pass on a re-synced environment
+env:
+  UV_LOCKED: "1"
+
+jobs:
+  lint:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run ruff check .
+
+  format:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run ruff format --check .
+
+  typecheck:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run mypy --strict -p jalonia.tracechain
+      - run: uv run mypy --strict scripts
+        if: ${{ !cancelled() }}
+
+  tests-linux:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        # Same reference as deploy/docker-compose.yml.
+        image: postgres:18.7-trixie@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+        env:
+          # Literal throwaway value: protects only an ephemeral database reachable from this job. Sole exception to rule 7 (S01-Q5).
+          POSTGRES_PASSWORD: ci-throwaway-password
+          POSTGRES_DB: tracechain_test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d tracechain_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+          --health-start-period 5s
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run pytest -m "not slow"
+        env:
+          # Built from the throwaway password of the service above (S01-Q5).
+          TRACECHAIN_TEST_DSN: postgresql://postgres:ci-throwaway-password@127.0.0.1:5432/tracechain_test
+
+  macos:
+    # One job, so it needs one macOS runner (Victor, 2026-12-24). Each check is its own
+    # step and runs even when an earlier check failed; a failed sync still fails the job.
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked --all-groups
+      - run: uv run pytest -m "not slow and not db"
+        if: ${{ !cancelled() }}
+      - run: uv run pytest -m "slow and not db"
+        if: ${{ !cancelled() }}
+      - run: uv run python scripts/check_licences.py
+        if: ${{ !cancelled() }}
+
+  slow-linux:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        # Same reference as deploy/docker-compose.yml.
+        image: postgres:18.7-trixie@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+        env:
+          # Literal throwaway value: protects only an ephemeral database reachable from this job. Sole exception to rule 7 (S01-Q5).
+          POSTGRES_PASSWORD: ci-throwaway-password
+          POSTGRES_DB: tracechain_test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d tracechain_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+          --health-start-period 5s
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run pytest -m slow
+        env:
+          # Built from the throwaway password of the service above (S01-Q5).
+          TRACECHAIN_TEST_DSN: postgresql://postgres:ci-throwaway-password@127.0.0.1:5432/tracechain_test
+
+  audit:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked
+      - name: Export the locked runtime and development dependencies
+        shell: bash
+        run: |
+          uv export --locked --all-groups --no-emit-workspace --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"
+          # pip-audit passes on an empty file: the export must hold a runtime and a development dependency.
+          grep -E '^psycopg==' "$RUNNER_TEMP/requirements.txt"
+          grep -E '^pytest==' "$RUNNER_TEMP/requirements.txt"
+      # pip-audit and all its dependencies come from a hashed requirements file, in a throwaway environment.
+      - run: uv venv --no-config --python 3.14.11 "$RUNNER_TEMP/audit-venv"
+      - run: 'uv pip install --no-config --require-hashes --no-deps --only-binary :all: --python "$RUNNER_TEMP/audit-venv" -r .github/requirements/pip-audit.txt'
+      - run: '"$RUNNER_TEMP/audit-venv/bin/pip-audit" --strict --disable-pip --require-hashes -r "$RUNNER_TEMP/requirements.txt"'
+      # The audit tool itself is audited too.
+      - run: '"$RUNNER_TEMP/audit-venv/bin/pip-audit" --strict --disable-pip --require-hashes -r .github/requirements/pip-audit.txt'
+        if: ${{ !cancelled() }}
+
+  licences:
+    # Platform markers change the installed set: macOS is checked in the macos job.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked --all-groups
+      - run: uv run python scripts/check_licences.py
+
+  compose-config:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.17"
+          enable-cache: false
+      - run: uv sync --locked
+      - name: Compose refuses to start without POSTGRES_PASSWORD
+        shell: bash
+        run: |
+          if env -u POSTGRES_PASSWORD docker compose -f deploy/docker-compose.yml config > /dev/null 2> "$RUNNER_TEMP/compose.err"; then
+            echo "compose accepted a missing POSTGRES_PASSWORD"
+            exit 1
+          fi
+          # It must fail for this reason, not for an unrelated one.
+          grep -F "set POSTGRES_PASSWORD in deploy/.env" "$RUNNER_TEMP/compose.err"
+      - name: Compose publishes on 127.0.0.1 only
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          POSTGRES_PASSWORD=dummy docker compose -f deploy/docker-compose.yml config > "$RUNNER_TEMP/compose.yml"
+          # One target line per port: each one must carry the loopback host IP, and no other one.
+          ports=$(grep -cE '^ +target: ' "$RUNNER_TEMP/compose.yml")
+          host_ips=$(grep -cE '^ +host_ip: ' "$RUNNER_TEMP/compose.yml")
+          loopback=$(grep -cE '^ +host_ip: 127\.0\.0\.1$' "$RUNNER_TEMP/compose.yml")
+          echo "ports=$ports host_ips=$host_ips loopback=$loopback"
+          test "$ports" -eq "$loopback"
+          test "$host_ips" -eq "$loopback"
