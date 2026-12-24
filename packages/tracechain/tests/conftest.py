@@ -9,8 +9,11 @@ because pytest prints the arguments of any failing test or fixture.
 
 import os
 import secrets
+import subprocess
+import sys
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import NoReturn, final
 
 import psycopg
@@ -24,6 +27,7 @@ from jalonia.tracechain import (
     schema_sql,
 )
 from psycopg import sql
+from psycopg.abc import Params, Query
 from psycopg.conninfo import make_conninfo
 
 DSN_VARIABLE = "TRACECHAIN_TEST_DSN"
@@ -39,6 +43,7 @@ DB_FIXTURES = frozenset(
         "chain_check",
         "chain_check_on",
         "writer_journal",
+        "tamper",
     }
 )
 CONNECT_TIMEOUT_SECONDS = 5
@@ -391,3 +396,118 @@ def chain_check(pg_admin: PgConnection) -> Callable[[], int]:
 def chain_check_on() -> Callable[[PgConnection], int]:
     """``check_chain`` over a connection of the test, for after a server restart."""
     return check_chain
+
+
+# Command fixtures (s04, ST3).
+COMMAND_DSN_VARIABLE = "TRACECHAIN_DSN"
+COMMAND_TIMEOUT_SECONDS = 120
+# The three triggers that refuse UPDATE, DELETE and TRUNCATE (s03, D88).
+PROTECTION_TRIGGERS = (
+    "tracechain_entries_no_update",
+    "tracechain_entries_no_delete",
+    "tracechain_entries_no_truncate",
+)
+_ENTRIES_TABLE = sql.SQL("tracechain.tracechain_entries")
+
+RunVerify = Callable[[RedactedDsn | str | None], subprocess.CompletedProcess[str]]
+Tamper = Callable[[Query, Params], int]
+
+
+def _command_path() -> Path:
+    """The installed ``tracechain`` command next to ``sys.executable``, or a failure."""
+    command = Path(sys.executable).parent / "tracechain"
+    if not command.is_file() or not os.access(command, os.X_OK):
+        pytest.fail(
+            "the tracechain command is not installed next to the interpreter"
+            " (run uv sync)",
+            pytrace=False,
+        )
+    return command
+
+
+@pytest.fixture
+def run_verify() -> RunVerify:
+    """Run ``tracechain verify`` as a separate process; return the completed process.
+
+    The environment holds only ``TRACECHAIN_DSN`` (left out when ``dsn`` is ``None``),
+    ``PATH`` and ``HOME``, so no ``PG*`` variable of the test run reaches libpq. The
+    DSN is passed in the environment, never on the command line (D106). A run longer
+    than 120 s fails the test.
+    """
+    command = _command_path()
+
+    def run(dsn: RedactedDsn | str | None) -> subprocess.CompletedProcess[str]:
+        environment = {
+            name: os.environ[name] for name in ("PATH", "HOME") if name in os.environ
+        }
+        if dsn is not None:
+            environment[COMMAND_DSN_VARIABLE] = (
+                dsn.reveal() if isinstance(dsn, RedactedDsn) else dsn
+            )
+        try:
+            # S603: the command is the installed tracechain script with a fixed
+            # argument; the DSN goes through the environment only.
+            return subprocess.run(  # noqa: S603
+                [str(command), "verify"],
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=COMMAND_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail(
+                f"tracechain verify ran longer than {COMMAND_TIMEOUT_SECONDS} s",
+                pytrace=False,
+            )
+
+    return run
+
+
+def trigger_modes(conn: PgConnection) -> dict[str, str]:
+    """``tgenabled`` of each non-internal trigger of the entries table, by name."""
+    rows = conn.execute(
+        "SELECT t.tgname, t.tgenabled FROM pg_catalog.pg_trigger AS t"
+        " WHERE t.tgrelid = 'tracechain.tracechain_entries'::pg_catalog.regclass"
+        " AND NOT t.tgisinternal"
+    ).fetchall()
+    return {str(name): str(mode) for name, mode in rows}
+
+
+@pytest.fixture
+def tamper(pg_admin: PgConnection) -> Tamper:
+    """Change stored entries as superuser, the protections restored afterwards.
+
+    ``tamper(query, params)`` runs in one transaction: ``DISABLE TRIGGER`` on the three
+    protection triggers, ``query`` with ``params``, ``ENABLE ALWAYS TRIGGER`` on the
+    three. Then the three must be in mode ``A`` again, or the test fails: without the
+    restore, ``verify`` would stop at ``PROTECTION_MISSING`` and never read the chain.
+    Returns the row count of ``query``. A statement that changes no row fails the test
+    and the transaction is rolled back, so a tamper that tampers nothing never passes.
+    """
+
+    def run(query: Query, params: Params) -> int:
+        with pg_admin.transaction():
+            for name in PROTECTION_TRIGGERS:
+                pg_admin.execute(
+                    sql.SQL("ALTER TABLE {} DISABLE TRIGGER {}").format(
+                        _ENTRIES_TABLE, sql.Identifier(name)
+                    )
+                )
+            changed = pg_admin.execute(query, params).rowcount
+            if changed == 0:
+                pytest.fail("the tamper statement changed no row", pytrace=False)
+            for name in PROTECTION_TRIGGERS:
+                pg_admin.execute(
+                    sql.SQL("ALTER TABLE {} ENABLE ALWAYS TRIGGER {}").format(
+                        _ENTRIES_TABLE, sql.Identifier(name)
+                    )
+                )
+        modes = trigger_modes(pg_admin)
+        if {name: modes.get(name) for name in PROTECTION_TRIGGERS} != dict.fromkeys(
+            PROTECTION_TRIGGERS, "A"
+        ):
+            pytest.fail("the protection triggers were not restored", pytrace=False)
+        return changed
+
+    return run

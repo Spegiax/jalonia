@@ -1,0 +1,557 @@
+"""The ``tracechain verify`` command: output and exit codes (s04, ST3; B7, D106, D107).
+
+Tests marked ``db`` run the installed command in a separate process with
+``run_verify``, against the real PostgreSQL. The others call ``main`` in-process with
+``verify`` replaced. A password of the DSN (a random canary for the DSNs built here)
+must never appear in stdout or stderr. All values are fictional.
+"""
+
+import os
+import re
+import secrets
+import socket
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Protocol
+
+import pytest
+from jalonia.tracechain import Entry, Journal
+from jalonia.tracechain import _cli as cli
+from jalonia.tracechain._verify import Anomaly, Valid, VerifyError
+from psycopg import Connection, sql
+from psycopg.abc import Params, Query
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+PgConnection = Connection[tuple[object, ...]]
+ChainCheck = Callable[[], int]
+Completed = subprocess.CompletedProcess[str]
+Tamper = Callable[[Query, Params], int]
+
+TABLE = "tracechain.tracechain_entries"
+NO_ROLE_LOGIN = "tracechain_test_norole_login"
+UPDATE_TRIGGER = "tracechain_entries_no_update"
+HASH = re.compile(r"sha256:[0-9a-f]{64}")
+USAGE_ERROR = "ERROR arguments: usage: tracechain verify\n"
+
+
+class Dsn(Protocol):
+    def reveal(self) -> str: ...
+
+
+class TracechainDsns(Protocol):
+    """What this file reads from the ``pg_tracechain`` fixture of conftest.py."""
+
+    @property
+    def superuser(self) -> Dsn: ...
+    @property
+    def writer(self) -> Dsn: ...
+    @property
+    def reader(self) -> Dsn: ...
+
+
+RunVerify = Callable[[Dsn | str | None], Completed]
+
+
+# Helpers.
+
+
+def append_entries(journal: Journal, n: int) -> list[Entry]:
+    return [
+        journal.append(
+            trace_id="4bf92f3577b34da6a3ce929d0e0e4736",
+            span_id=f"{index:016x}",
+            parent_span_id=None,
+            actor="agent:support",
+            action="tool.requested",
+            status="ok",
+            attrs={"step": index},
+        )
+        for index in range(1, n + 1)
+    ]
+
+
+def canary() -> str:
+    return "canary" + secrets.token_hex(16)
+
+
+def password_of(dsn: Dsn) -> str:
+    """The password of ``dsn``. Failures never show it: no bare assert on its value."""
+    password = conninfo_to_dict(dsn.reveal()).get("password")
+    # Shorter, a password could appear in an output by chance and the check would
+    # mean nothing.
+    if not isinstance(password, str) or len(password) < 8:
+        pytest.fail("the DSN has no password of 8 characters or more", pytrace=False)
+    return password
+
+
+def assert_secret_absent(completed: Completed, secret: str) -> None:
+    # A bare assert would print stdout or stderr, which would then hold the secret.
+    leaked = secret in completed.stdout or secret in completed.stderr
+    assert not leaked, "the password appears in the output of the command"
+
+
+def assert_error(completed: Completed, step: str, secret: str | None) -> str:
+    """Exit 2, nothing on stdout, one ``ERROR <step>: `` line on stderr; its reason."""
+    if secret is not None:
+        assert_secret_absent(completed, secret)
+    assert completed.returncode == 2
+    assert completed.stdout == ""
+    lines = completed.stderr.splitlines()
+    assert len(lines) == 1
+    assert lines[0].startswith(f"ERROR {step}: ")
+    return lines[0].removeprefix(f"ERROR {step}: ")
+
+
+def closed_port() -> int:
+    """A local TCP port with nothing listening (bound then released)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def create_login_without_role(conn: PgConnection, name: str) -> str:
+    """Create a login role member of no role; return its random password.
+
+    As ``create_login`` of conftest.py: only the SCRAM verifier reaches the server.
+    """
+    password = canary()
+    verifier = conn.pgconn.encrypt_password(
+        password.encode("utf-8"), name.encode("utf-8"), b"scram-sha-256"
+    )
+    conn.execute(
+        sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+            sql.Identifier(name), sql.Literal(verifier.decode("ascii"))
+        )
+    )
+    return password
+
+
+def stored(conn: PgConnection, column: str, seq: int) -> object:
+    row = conn.execute(
+        sql.SQL("SELECT {} FROM tracechain.tracechain_entries WHERE seq = %s").format(
+            sql.Identifier(column)
+        ),
+        (seq,),
+    ).fetchone()
+    assert row is not None
+    return row[0]
+
+
+# Valid logs (TC-12, TC-18).
+
+
+@pytest.mark.db
+def test_tc12_intact_log_prints_last_seq_and_hash(
+    pg_tracechain: TracechainDsns,
+    writer_journal: Journal,
+    chain_check: ChainCheck,
+    run_verify: RunVerify,
+) -> None:
+    entries = append_entries(writer_journal, 100)
+    assert chain_check() == 100
+    completed = run_verify(pg_tracechain.reader)
+    assert_secret_absent(completed, password_of(pg_tracechain.reader))
+    assert HASH.fullmatch(entries[-1].entry_hash) is not None
+    assert completed.stdout == (
+        f"OK entries=100 last_seq=100 last_entry_hash={entries[-1].entry_hash}\n"
+    )
+    assert completed.stderr == ""
+    assert completed.returncode == 0
+
+
+@pytest.mark.db
+def test_tc18_empty_log_is_valid(
+    pg_tracechain: TracechainDsns, run_verify: RunVerify
+) -> None:
+    completed = run_verify(pg_tracechain.reader)
+    assert_secret_absent(completed, password_of(pg_tracechain.reader))
+    assert (completed.returncode, completed.stdout, completed.stderr) == (
+        0,
+        "OK entries=0\n",
+        "",
+    )
+
+
+# Anomalies (TC-17, TC-33).
+
+
+@pytest.mark.db
+def test_tc17_unknown_format_version_exits_1(
+    pg_tracechain: TracechainDsns,
+    pg_admin: PgConnection,
+    writer_journal: Journal,
+    tamper: Tamper,
+    run_verify: RunVerify,
+) -> None:
+    append_entries(writer_journal, 100)
+    assert stored(pg_admin, "format_version", 50) == 1
+    changed = tamper(
+        "UPDATE tracechain.tracechain_entries SET format_version = 2 WHERE seq = %s",
+        (50,),
+    )
+    assert changed == 1
+    assert stored(pg_admin, "format_version", 50) == 2
+    completed = run_verify(pg_tracechain.reader)
+    assert_secret_absent(completed, password_of(pg_tracechain.reader))
+    assert completed.stdout == "ANOMALY type=UNKNOWN_FORMAT seq=50 expected=1 found=2\n"
+    assert completed.stderr == ""
+    assert completed.returncode == 1
+
+
+@pytest.mark.db
+def test_tc33_disabled_trigger_exits_1(
+    pg_tracechain: TracechainDsns,
+    pg_admin: PgConnection,
+    writer_journal: Journal,
+    chain_check: ChainCheck,
+    run_verify: RunVerify,
+) -> None:
+    append_entries(writer_journal, 10)
+    pg_admin.execute(f"ALTER TABLE {TABLE} DISABLE TRIGGER {UPDATE_TRIGGER}")
+    # The chain is intact: only the protection is missing.
+    assert chain_check() == 10
+    completed = run_verify(pg_tracechain.reader)
+    assert_secret_absent(completed, password_of(pg_tracechain.reader))
+    assert completed.returncode == 1
+    assert completed.stderr == ""
+    assert completed.stdout.startswith(
+        f"ANOMALY type=PROTECTION_MISSING seq=- expected=trigger {UPDATE_TRIGGER}: "
+    )
+    assert completed.stdout.endswith(" mode D\n")
+    assert completed.stdout.count("\n") == 1
+
+
+# Execution errors (TC-19) and refused sessions (D107).
+
+
+@pytest.mark.parametrize(
+    ("case", "step", "reason"),
+    [
+        ("closed-port", "connect", "OperationalError"),
+        ("closed-port-uri", "connect", "OperationalError"),
+        ("missing-variable", "environment", "TRACECHAIN_DSN is not set"),
+        ("empty-value", "environment", "TRACECHAIN_DSN is empty"),
+        ("blank-value", "environment", "TRACECHAIN_DSN is empty"),
+    ],
+)
+def test_tc19_execution_errors_exit_2(
+    case: str, step: str, reason: str, run_verify: RunVerify
+) -> None:
+    secret = canary()
+    port = closed_port()
+    dsns: dict[str, str | None] = {
+        "closed-port": (
+            f"host=127.0.0.1 port={port} dbname=tracechain_test"
+            f" user=tracechain_test_nobody password={secret} connect_timeout=5"
+        ),
+        "closed-port-uri": (
+            f"postgresql://tracechain_test_nobody:{secret}@127.0.0.1:{port}"
+            "/tracechain_test?connect_timeout=5"
+        ),
+        "missing-variable": None,
+        "empty-value": "",
+        "blank-value": " \t ",
+    }
+    assert assert_error(run_verify(dsns[case]), step, secret) == reason
+
+
+@pytest.mark.db
+def test_tc19_login_member_of_no_role_exits_2(
+    pg_tracechain: TracechainDsns, pg_admin: PgConnection, run_verify: RunVerify
+) -> None:
+    password = create_login_without_role(pg_admin, NO_ROLE_LOGIN)
+    dsn = make_conninfo(
+        pg_tracechain.superuser.reveal(), user=NO_ROLE_LOGIN, password=password
+    )
+    reason = assert_error(run_verify(dsn), "protections", password)
+    assert reason == "InsufficientPrivilege"
+
+
+@pytest.mark.db
+def test_superuser_session_exits_2(
+    pg_tracechain: TracechainDsns, run_verify: RunVerify
+) -> None:
+    completed = run_verify(pg_tracechain.superuser)
+    reason = assert_error(completed, "role_check", password_of(pg_tracechain.superuser))
+    assert reason == "the session role is not a read-only role (superuser)"
+
+
+@pytest.mark.db
+def test_writer_session_exits_2(
+    pg_tracechain: TracechainDsns, writer_journal: Journal, run_verify: RunVerify
+) -> None:
+    append_entries(writer_journal, 2)
+    completed = run_verify(pg_tracechain.writer)
+    reason = assert_error(completed, "role_check", password_of(pg_tracechain.writer))
+    assert reason == "the session role is not a read-only role (has INSERT)"
+
+
+def test_malformed_dsn_exits_2_without_the_password(run_verify: RunVerify) -> None:
+    # libpq copies a fragment of a malformed string into its message.
+    secret = canary()
+    for dsn in (
+        f"password={secret} no_equal_sign",
+        f"password={secret}no_equal_sign",
+        f"host=127.0.0.1 password='{secret}",
+        f"postgresql://user:{secret}@[127.0.0.1/tracechain_test",
+    ):
+        completed = run_verify(dsn)
+        assert_error(completed, "connect", secret)
+
+
+# Usage errors.
+
+
+def run_command(arguments: list[str], dsn: str) -> Completed:
+    """``tracechain <arguments>`` with ``dsn`` in the environment (as run_verify)."""
+    command = Path(sys.executable).parent / "tracechain"
+    assert command.is_file()
+    environment = {
+        name: os.environ[name] for name in ("PATH", "HOME") if name in os.environ
+    }
+    environment["TRACECHAIN_DSN"] = dsn
+    # S603: the installed tracechain script with arguments written in this file.
+    return subprocess.run(  # noqa: S603
+        [str(command), *arguments],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        pytest.param([], id="no-subcommand"),
+        pytest.param(["check"], id="unknown-subcommand"),
+        pytest.param(["password=SECRET"], id="secret-as-subcommand"),
+        pytest.param(["verify", "--dsn", "password=SECRET"], id="unknown-option"),
+        pytest.param(["verify", "--dsn=password=SECRET"], id="unknown-option-equal"),
+        pytest.param(["verify", "password=SECRET"], id="extra-argument"),
+        pytest.param(["--password=SECRET", "verify"], id="option-before"),
+        pytest.param(["verify", "-h"], id="help-short"),
+        pytest.param(["verify", "--help"], id="help-long"),
+        pytest.param(["--help"], id="help-top"),
+        pytest.param(["ver"], id="abbreviated-subcommand"),
+    ],
+)
+def test_usage_errors_exit_2_without_the_arguments(arguments: list[str]) -> None:
+    secret = canary()
+    given = [argument.replace("SECRET", secret) for argument in arguments]
+    # The DSN names a closed port: a usage error must stop before any connection.
+    dsn = f"host=127.0.0.1 port={closed_port()} password={secret}"
+    completed = run_command(given, dsn)
+    assert_secret_absent(completed, secret)
+    assert (completed.returncode, completed.stdout, completed.stderr) == (
+        2,
+        "",
+        USAGE_ERROR,
+    )
+
+
+# In-process main, verify replaced: the mapping of results to exit codes.
+
+
+FAKE_HASH = "sha256:" + "ab" * 32
+
+
+@pytest.fixture
+def fake_dsn(monkeypatch: pytest.MonkeyPatch) -> str:
+    secret = canary()
+    monkeypatch.setenv("TRACECHAIN_DSN", f"host=127.0.0.1 password={secret}")
+    return secret
+
+
+def replace_verify(monkeypatch: pytest.MonkeyPatch, outcome: object) -> list[str]:
+    calls: list[str] = []
+
+    def fake(conninfo: str) -> object:
+        calls.append(conninfo)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(cli, "verify", fake)
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("outcome", "code", "stdout"),
+    [
+        pytest.param(Valid(0, None, None), 0, "OK entries=0\n", id="empty"),
+        pytest.param(
+            Valid(3, 3, FAKE_HASH),
+            0,
+            f"OK entries=3 last_seq=3 last_entry_hash={FAKE_HASH}\n",
+            id="valid",
+        ),
+        pytest.param(
+            Anomaly("HASH_MISMATCH", 7, FAKE_HASH, "not a hash (length 3)"),
+            1,
+            f"ANOMALY type=HASH_MISMATCH seq=7 expected={FAKE_HASH}"
+            " found=not a hash (length 3)\n",
+            id="hash-mismatch",
+        ),
+        pytest.param(
+            Anomaly("PROTECTION_MISSING", None, "trigger x: mode A", "mode D"),
+            1,
+            "ANOMALY type=PROTECTION_MISSING seq=- expected=trigger x: mode A"
+            " found=mode D\n",
+            id="protection-missing",
+        ),
+        pytest.param(
+            Anomaly("SEQ_GAP", 2, "2", "not an integer (type bool)"),
+            1,
+            "ANOMALY type=SEQ_GAP seq=2 expected=2 found=not an integer (type bool)\n",
+            id="seq-gap",
+        ),
+    ],
+)
+def test_result_maps_to_exit_code(
+    outcome: Valid | Anomaly,
+    code: int,
+    stdout: str,
+    fake_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    calls = replace_verify(monkeypatch, outcome)
+    assert cli.main(["verify"]) == code
+    out, err = capsys.readouterr()
+    assert (out, err) == (stdout, "")
+    # The DSN reaches verify unchanged, from TRACECHAIN_DSN only.
+    assert calls == [f"host=127.0.0.1 password={fake_dsn}"]
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        pytest.param(Valid(0, 0, None), id="empty-with-seq"),
+        pytest.param(Valid(0, None, FAKE_HASH), id="empty-with-hash"),
+        pytest.param(Valid(2, None, FAKE_HASH), id="no-seq"),
+        pytest.param(Valid(2, 2, None), id="no-hash"),
+        pytest.param(Valid(-1, None, None), id="negative-count"),
+        pytest.param(Valid(True, 1, FAKE_HASH), id="bool-count"),
+    ],
+)
+def test_inconsistent_valid_result_exits_2(
+    outcome: Valid,
+    fake_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    replace_verify(monkeypatch, outcome)
+    assert cli.main(["verify"]) == 2
+    assert capsys.readouterr() == ("", "ERROR result: inconsistent valid result\n")
+
+
+def test_object_of_another_type_exits_2(
+    fake_dsn: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    replace_verify(monkeypatch, "OK entries=0")
+    assert cli.main(["verify"]) == 2
+    assert capsys.readouterr() == ("", "ERROR unexpected: AttributeError\n")
+
+
+def test_verify_error_exits_2_with_step_and_detail(
+    fake_dsn: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    replace_verify(monkeypatch, VerifyError("read_chain", "QueryCanceled"))
+    assert cli.main(["verify"]) == 2
+    assert capsys.readouterr() == ("", "ERROR read_chain: QueryCanceled\n")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [RuntimeError, ValueError, KeyError, UnicodeEncodeError],
+)
+def test_unexpected_exception_exits_2_with_its_type_only(
+    error: type[Exception],
+    fake_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    message = f"host=127.0.0.1 password={fake_dsn}"
+    raised = (
+        UnicodeEncodeError("utf-8", message, 0, 1, message)
+        if error is UnicodeEncodeError
+        else error(message)
+    )
+    replace_verify(monkeypatch, raised)
+    assert cli.main(["verify"]) == 2
+    out, err = capsys.readouterr()
+    assert fake_dsn not in out
+    assert fake_dsn not in err
+    assert (out, err) == ("", f"ERROR unexpected: {error.__name__}\n")
+
+
+def test_printed_lines_are_printable_ascii(
+    fake_dsn: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    replace_verify(
+        monkeypatch, Anomaly("PROTECTION_MISSING", None, "a\x1b[2Jb\nc", "d\u00e9")
+    )
+    assert cli.main(["verify"]) == 1
+    out, err = capsys.readouterr()
+    assert out == (
+        "ANOMALY type=PROTECTION_MISSING seq=- expected=a\\x1b[2Jb\\nc found=d\\xe9\n"
+    )
+    assert err == ""
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_missing_or_empty_variable_never_calls_verify(
+    value: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    if value is None:
+        monkeypatch.delenv("TRACECHAIN_DSN", raising=False)
+    else:
+        monkeypatch.setenv("TRACECHAIN_DSN", value)
+    calls = replace_verify(monkeypatch, Valid(0, None, None))
+    assert cli.main(["verify"]) == 2
+    state = "is not set" if value is None else "is empty"
+    assert capsys.readouterr() == ("", f"ERROR environment: TRACECHAIN_DSN {state}\n")
+    assert calls == []
+
+
+def test_usage_error_in_process_never_calls_verify(
+    fake_dsn: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = replace_verify(monkeypatch, Valid(0, None, None))
+    assert cli.main(["verify", f"--dsn={fake_dsn}"]) == 2
+    assert capsys.readouterr() == ("", USAGE_ERROR)
+    assert calls == []
+
+
+# The tamper fixture itself.
+
+
+@pytest.mark.db
+def test_tamper_that_changes_no_row_fails_and_rolls_back(
+    pg_tracechain: TracechainDsns,
+    pg_admin: PgConnection,
+    writer_journal: Journal,
+    tamper: Tamper,
+) -> None:
+    append_entries(writer_journal, 3)
+    with pytest.raises(pytest.fail.Exception, match="changed no row"):
+        tamper(
+            "UPDATE tracechain.tracechain_entries SET status = 'error' WHERE seq = %s",
+            (99,),
+        )
+    modes = pg_admin.execute(
+        "SELECT t.tgname, t.tgenabled FROM pg_catalog.pg_trigger AS t"
+        " WHERE t.tgrelid = 'tracechain.tracechain_entries'::pg_catalog.regclass"
+        " AND NOT t.tgisinternal ORDER BY t.tgname"
+    ).fetchall()
+    assert modes == [
+        ("tracechain_entries_no_delete", "A"),
+        ("tracechain_entries_no_truncate", "A"),
+        ("tracechain_entries_no_update", "A"),
+    ]
