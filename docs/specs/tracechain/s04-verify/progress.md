@@ -8,7 +8,7 @@ Task start (UTC): 2026-12-24T21:19:03Z.
 | ST1 - Streamed chain check | Critical | Done | - |
 | ST2 - Protection check | Critical | Done | - |
 | ST3 - Command, output, exit codes | Critical | Done | - |
-| ST4 - Tampering tests | Critical | Not started | - |
+| ST4 - Tampering tests | Critical | Done | - |
 | ST5 - s03 scenarios with verify, TC-32 | Critical | Not started | - |
 
 ## Mutation checks
@@ -27,3 +27,6 @@ One line per mutation: subtask, mutation made by hand, test that failed.
 - ST3: anomaly mapped to exit 0: `test_tc17_unknown_format_version_exits_1`, `test_tc33_disabled_trigger_exits_1`, `test_result_maps_to_exit_code[hash-mismatch]`, `[protection-missing]`, `[seq-gap]` and `test_printed_lines_are_printable_ascii` failed (`test_verify_cli.py`). TC-13 is written in ST4.
 - ST3: generic `except` of `main` removed: `test_unexpected_exception_exits_2_with_its_type_only` (4 cases) and `test_object_of_another_type_exits_2` failed.
 - ST3: both guards of the parser removed (`error` override and `exit_on_error=False`), so argparse prints its own message: the 11 cases of `test_usage_errors_exit_2_without_the_arguments` and `test_usage_error_in_process_never_calls_verify` failed. Either guard alone keeps them green (each is enough).
+- ST4: `tamper` without the `ENABLE ALWAYS` restore: the 28 tampering tests of `test_verify_chain.py` (TC-13 to TC-16, TC-20, both cases of `test_tc24_first_and_last_entry_modified`, the 17 cases of `test_tc24_each_column_modified`, the 4 cases of `test_tc25_swap_delete_first_duplicate_last`) failed on the fixture check "the protection triggers were not restored". With that check also removed, the same 28 failed with `ANOMALY type=PROTECTION_MISSING ... mode D` on stdout instead of the expected line. `test_tc24_cases_cover_every_column` tampers nothing and stayed green.
+- ST4: check order swapped in `check_rows` (`HASH_MISMATCH` before `BROKEN_LINK`): `test_tc16_inserted_entry_is_broken_link`, `test_tc24_each_column_modified[prev_hash]` and `test_tc25_swap_delete_first_duplicate_last[swap-40-60]` failed. TC-14 stays green, as expected: entry 51 is unchanged, so its own hash still matches and only its link is broken, whatever the order. In TC-16 and the swap, the row at the reported seq has a seq other than the one it was hashed with, so both checks fail and the order decides.
+- ST4: `seq` check removed: `test_tc15_deleted_entry_is_seq_gap`, `test_tc24_each_column_modified[seq]`, `test_tc25_swap_delete_first_duplicate_last[delete-first]` and `[exact-copy-last-no-keys]` failed.
