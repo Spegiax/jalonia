@@ -10,7 +10,7 @@ Task start (UTC): 2026-12-24T21:19:03Z. PR opened (UTC): 2026-12-24T23:22:55Z.
 | ST3 - Command, output, exit codes | Critical | Done | 3aec5ed |
 | ST4 - Tampering tests | Critical | Done | 6ca7f3f |
 | ST5 - s03 scenarios with verify, TC-32 | Critical | Done; the two TC-32 mutations were not run at the ST5 commit (review.md V1), they were run with the review fixes (below) | a255b16 |
-| Review fixes (security review A to F, code review G) | Critical | Done, not committed yet | - |
+| Review fixes (security review A to F and second pass, code review G) | Critical | Done | 505112e, 5ce22cc |
 
 ## Mutation checks
 
