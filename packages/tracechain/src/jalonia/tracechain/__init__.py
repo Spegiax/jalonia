@@ -8,5 +8,33 @@ from jalonia.tracechain._canonical import (
     CanonicalFormError,
     canonical_bytes,
 )
+from jalonia.tracechain._entry import (
+    ACTIONS,
+    ATTRS_KEYS,
+    FORMAT_VERSION,
+    GENESIS_PREV_HASH,
+    HASHED_FIELDS,
+    STATUSES,
+    Entry,
+    EntryValidationError,
+    build_entry,
+    compute_entry_hash,
+    format_ts,
+)
 
-__all__ = ["MAX_SAFE_INTEGER", "CanonicalFormError", "canonical_bytes"]
+__all__ = [
+    "ACTIONS",
+    "ATTRS_KEYS",
+    "FORMAT_VERSION",
+    "GENESIS_PREV_HASH",
+    "HASHED_FIELDS",
+    "MAX_SAFE_INTEGER",
+    "STATUSES",
+    "CanonicalFormError",
+    "Entry",
+    "EntryValidationError",
+    "build_entry",
+    "canonical_bytes",
+    "compute_entry_hash",
+    "format_ts",
+]

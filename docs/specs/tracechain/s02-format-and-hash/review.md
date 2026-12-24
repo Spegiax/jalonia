@@ -27,3 +27,11 @@ One line per point: what was chosen, why, how to undo.
 | R21 | Depth counted in objects: the top-level object is at depth 1, a lone scalar at 0; `MAX_DEPTH` not re-exported | Most direct reading of "deeper than 32 objects"; not in the planned public API | Change the comparison or export it |
 | R22 | `CanonicalFormError.__reduce__` keeps `rule` through pickling | Without it, unpickling puts the message in `rule` | Remove the method and its test |
 | R23 | A dict changed by another thread during the walk raises Python's `RuntimeError`, not `CanonicalFormError` | Caller bug, not an input to hash; rows read by s04 are never shared | Catch `RuntimeError` in `canonical_bytes` |
+| R24 | Extra rule names: `value` (format_version not 1), `date` (well-formed but impossible `ts`), `key_type` and `key_not_allowed` (attrs), `timezone` and `range` (`format_ts`) | One stable name per refusal, documented in the `_entry.py` docstring | Rename in `_entry.py` and the tests |
+| R25 | `format_ts` raises `EntryValidationError` (field `ts`) and requires an exact `datetime` | Explicit refusal, same exact-type rule as R3 | Use `isinstance` or another error type |
+| R26 | With `status` `ok`, any non-`None` `error_code` is refused as `forbidden` before its type or format is checked | The presence alone breaks B1 | Reorder `_check_error_code` |
+| R27 | `compute_entry_hash` requires an exact `dict` (rule `type`) and checks key types before the field set | Deny by default; no foreign `__hash__` runs; only `CanonicalFormError` escapes. s04 builds a plain dict per row | Convert with `dict(fields)` |
+| R28 | A direct `Entry(...)` requires an exact `dict` for `attrs`, so `dataclasses.replace(entry)` needs `attrs=dict(entry.attrs)` | No arbitrary mapping accepted; tested | Accept `MappingProxyType` in `_validated_fields` |
+| R29 | `build_entry` validates twice (its own copy, then `Entry.__post_init__`) | One validation path for both entry points; the "no copy" mutation is caught | Let `build_entry` rely on `Entry` alone |
+| R30 | The first refused `attrs` key follows insertion order | Deterministic (R6) | Sort the keys before checking |
+| R31 | `Entry` is not hashable (`MappingProxyType`) and not picklable; equality works | Not needed by the plan; s03 and s04 use `hashed_fields()` | Add `__hash__` and `__reduce__` when a spec needs them |
