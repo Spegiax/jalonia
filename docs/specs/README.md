@@ -7,7 +7,7 @@ Updated by the orchestration at every PR. The code-reviewer checks that this fil
 | tracechain/contract-v1 (contract) | Validated | - | - | - |
 | tracechain/s01-foundations | Done | `tracechain/s01-foundations/plan.md` | Yes | #3 |
 | tracechain/s02-format-and-hash | Done | `tracechain/s02-format-and-hash/plan.md` | Yes | #5 |
-| tracechain/s03-storage-and-append | Plan in review | `tracechain/s03-storage-and-append/plan.md` | To decide at plan review | - |
+| tracechain/s03-storage-and-append | In progress | `tracechain/s03-storage-and-append/plan.md` | Yes | - |
 | tracechain/s04-verify | Spec written | - | To decide at plan review | - |
 | tracechain/s05-example-and-docs | Spec written | - | To decide at plan review | - |
 | ci/docs-only-skip (no spec) | Done | `ci/docs-only-skip/plan.md` | No | #6 |

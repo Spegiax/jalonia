@@ -4,7 +4,7 @@ Spec: `docs/specs/tracechain/s03-storage-and-append/spec.md`. Contract: `docs/sp
 Task start (UTC, D76): 2026-12-24T14:11:54Z.
 Branch: `feature/tracechain-s03-storage-and-append`, from `develop`. PR to `develop`, no merge.
 
-Status: plan in review. Waiting for Victor's approval, including the questions Q-1 to Q-5 and the security review decision (Q-6). Choices made by the orchestration: `review.md` in this folder (D95).
+Status: approved by Victor on 2026-12-24 with the recommendations of Q-1 to Q-6: Q-1 recorded as D101, Q-2 as D102, Q-3 as D103, Q-4 as D104, Q-5 as D105, Q-6 security review yes. Contract B6 updated for D102 and D103. Choices made by the orchestration: `review.md` in this folder (D95).
 
 ## Context
 
@@ -124,7 +124,7 @@ ST4 (`test_append_restart.py`, `slow`, `db`):
 - **Q-5 Dedicated schema.** Proposed: the table lives in a schema `tracechain` (`tracechain.tracechain_entries`), owned by `tracechain_owner`, instead of `public`. Since PostgreSQL 15, `public` belongs to the database owner, so the owner role would need extra rights on it; a dedicated schema also isolates the grants. The contract names the table, not the schema. Alternative: `public.tracechain_entries`. Recommendation: dedicated schema. Related limit to approve: the advisory lock key is a fixed constant, so there is one journal per database; another application taking the same key would block appends or be blocked by them. A configurable key or several journals per database go to `docs/deferred.md`.
 - **Q-6 Security review.** Proposed: yes (below).
 
-## Security review: yes (to approve, Q-6)
+## Security review: yes (approved, Q-6)
 
 Reason: s03 defines the roles, grants and triggers that make the log append-only (B6), takes the lock that prevents forks (B5), and handles the conninfo, which carries a password (rule 7). A bug here lets a writer change history or lets two writers fork the chain without any error.
 
