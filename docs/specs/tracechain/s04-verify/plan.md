@@ -4,7 +4,7 @@ Spec: `docs/specs/tracechain/s04-verify/spec.md`. Contract: `docs/specs/tracecha
 Task start (UTC, D76): 2026-12-24T21:19:03Z.
 Branch: `feature/tracechain-s04-verify`, from `develop`. PR to `develop`, no merge.
 
-Status: plan in review. Choices made by the orchestration: `review.md` in this folder (D95).
+Status: plan in review (plan-reviewer: VALIDÉ AVEC RÉSERVES, reserves 1 to 12 taken into this version). Choices made by the orchestration: `review.md` in this folder (D95).
 
 ## Context
 
@@ -24,7 +24,6 @@ None added. Runtime: `psycopg` (already there, D86), `argparse`, `os`, `sys` (st
 ```
 packages/tracechain/src/jalonia/tracechain/_verify.py      ST1, ST2: protection check, streamed chain check, result types
 packages/tracechain/src/jalonia/tracechain/_cli.py         ST3: `tracechain verify`, output, exit codes
-packages/tracechain/src/jalonia/tracechain/__main__.py     ST3: `python -m jalonia.tracechain` calls the same main
 packages/tracechain/pyproject.toml                         ST3: [project.scripts] tracechain = "jalonia.tracechain._cli:main"
 packages/tracechain/tests/conftest.py                      ST3: fixtures `run_verify` (subprocess) and `tamper` (superuser, triggers bypassed then restored)
 packages/tracechain/tests/test_verify_rows.py              ST1: pure checks over in-memory rows (no db marker, runs on macOS too)
@@ -42,7 +41,7 @@ All tests that need PostgreSQL carry the `db` marker (D92); TC-32 also carries `
 ### Connection and session (Q-1, Q-2)
 
 - The connection string comes from the environment variable `TRACECHAIN_DSN`, never from the command line (an argument is visible to every user of the machine in the process list; rule 7). Missing or empty: exit 2. libpq features reached through the string (`service=`, `.pgpass`) work as usual.
-- One connection, one transaction: `REPEATABLE READ`, `READ ONLY`, `search_path = pg_catalog, pg_temp`, `lock_timeout` 10 s, `connect_timeout` 10 s (as R5 of s03). The protection check and the chain read see the same snapshot: an append committed during the run is either fully seen or not at all.
+- One connection, one transaction: `REPEATABLE READ`, `READ ONLY`, `search_path = pg_catalog, pg_temp`, `lock_timeout` 10 s, `connect_timeout` 10 s (as R5 of s03). The chain read and the SQL queries on `pg_trigger`, `pg_proc`, `pg_class` and `pg_rewrite` see the transaction snapshot: an append committed during the run is either fully seen or not at all. The privilege functions (`has_table_privilege`, `has_any_column_privilege`, `pg_has_role`) read the current catalogue, not the snapshot: a grant made during the run can be seen by them and not by the rest. Accepted and written here: the window is the duration of one run, and the next run sees the grant.
 - Session role check before anything else (Q-2): the session must not be a superuser and must have, on `tracechain.tracechain_entries`, `SELECT` and none of the seven other table privileges. Otherwise exit 2, "the session role is not a read-only role". So `verify` reads with the reader role, as B7 says, and a writer or administrator account is refused explicitly.
 
 ### Protection check (B7, D88, Q-3)
@@ -52,23 +51,28 @@ Run first, in a fixed order; the first missing protection is reported as `PROTEC
 Contract items (always in scope):
 
 1. The table exists as a permanent ordinary table (otherwise nothing else can be checked).
-2. Each of the three triggers `tracechain_entries_no_update`, `_no_delete`, `_no_truncate` exists, is `BEFORE`, `FOR EACH STATEMENT`, on its event only, and calls `tracechain.tracechain_refuse_change()`; its `tgenabled` is `A`. `D`, `O` and `R` are reported (`O` and `R` are skipped under `session_replication_role`, s03 note).
-3. `tracechain_writer` has, among the eight table privileges (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`, `MAINTAIN`), exactly `INSERT` and `SELECT`; `tracechain_reader` exactly `SELECT`. Checked with `has_table_privilege`, which counts privileges inherited through role membership and `PUBLIC`, and with `has_any_column_privilege` for `UPDATE` (a column-level `GRANT UPDATE (status)` passes a table-level check).
+2. Each of the three triggers `tracechain_entries_no_update`, `_no_delete`, `_no_truncate` exists with exactly its definition: `tgtype` 18 (`BEFORE UPDATE FOR EACH STATEMENT`), 10 (`BEFORE DELETE`), 34 (`BEFORE TRUNCATE`); `tgattr` empty (an `UPDATE OF error_code` trigger does not fire on `SET status`); `tgqual` null (no `WHEN` clause); `NOT tgisinternal`; `tgfoid` = `'tracechain.tracechain_refuse_change()'::pg_catalog.regprocedure`; `tgenabled` = `A`. `D`, `O` and `R` are reported (`O` and `R` are skipped under `session_replication_role`, s03 note).
+3. `tracechain_writer` has, among the eight table privileges (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`, `MAINTAIN`), exactly `INSERT` and `SELECT`; `tracechain_reader` exactly `SELECT`. The four privileges that exist on columns (`SELECT`, `INSERT`, `UPDATE`, `REFERENCES`) are checked with `has_any_column_privilege`, true for a table-level or a column-level grant (a `GRANT INSERT (seq) TO tracechain_reader` passes a table-level check); the four others with `has_table_privilege`. Both count privileges inherited through role membership (with `INHERIT`), predefined roles such as `pg_write_all_data`, and `PUBLIC`. `MAINTAIN` exists from PostgreSQL 17 and is checked only when `server_version_num` >= 170000 (on 16 it cannot be granted).
+   Each role and the function are checked for existence first: a missing one is `PROTECTION_MISSING`, not an error of `has_table_privilege` or `::regprocedure` (exit 2).
 
 Extensions proposed in Q-3 (each closes a way around items 2 and 3, found in the s03 notes):
 
-4. The trigger function `tracechain.tracechain_refuse_change()` is owned by `tracechain_owner`, is `plpgsql`, `SECURITY INVOKER`, has `search_path = pg_catalog, pg_temp`, and its body is the body of `schema_v1.sql` (a `CREATE OR REPLACE FUNCTION` with an empty body leaves the triggers present and enabled). The expected body is read from `schema_sql()` at run time, not copied, so the two cannot drift; a test proves the extraction finds it.
+4. The trigger function `tracechain.tracechain_refuse_change()` is owned by `tracechain_owner`, is `plpgsql`, `SECURITY INVOKER`, has `search_path = pg_catalog, pg_temp`, and its body is the body of `schema_v1.sql` (a `CREATE OR REPLACE FUNCTION` with an empty body leaves the triggers present and enabled). The expected body is read from `schema_sql()` at run time, not copied, so the two cannot drift; an empty or missing extraction is an execution error (exit 2), and a test proves the extraction finds it.
 5. Row level security is neither enabled nor forced on the table: a policy can hide rows from the reader, so `verify` would check a chain other than the stored one.
 6. The three group roles are members of no role (`pg_auth_members`): a membership with `SET` but no `INHERIT` (for instance of a superuser role) is not visible to `has_table_privilege` and lets the writer become that role. `schema_v1.sql` already refuses this state.
 
-Left out of s04, added to `docs/deferred.md` (Q-3): rules on the table, other triggers, parent or child tables, privileges of roles other than the three, ownership of the schema and the table, event triggers, the memberships of the login accounts. Why: none of them changes or hides a stored row without also breaking item 2, 3, 5 or the hash chain, which `verify` then reports; `verify` reads `FROM ONLY`, so a child table is never read.
+Intermediate option of Q-3 (recommended, from the plan review):
+
+7. No rule on the table (`pg_rewrite`) and no non-internal trigger other than the three. Why: a rule `ON INSERT DO INSTEAD INSERT INTO <other table>` still reports one row, so `Journal` reports success while every later entry goes elsewhere and `verify` returns 0; a `BEFORE INSERT FOR EACH ROW` trigger can rewrite `NEW`, hashes included, and forge later entries without breaking the chain. Both are administrator actions (class B9), but `schema_v1.sql` already has the two queries, so the cost is two queries and their tests.
+
+Left out of s04, added to `docs/deferred.md`: structure of the table (columns, types, keys), parent or child tables, privileges of roles other than the three, ownership of the schema and the table, event triggers, the memberships of the login accounts. Why: a change of structure or type changes the values read and breaks the hash chain, which `verify` reports; `verify` reads `FROM ONLY`, so a child table is never read; the other points need a role other than the three, which the triggers still refuse (D102) unless items 2 or 7 fail.
 
 ### Chain check (B7)
 
 - Reads `SELECT <14 columns> FROM ONLY tracechain.tracechain_entries ORDER BY seq` through a server-side (named) cursor, in batches of 1,000 rows. Only the previous `seq`, the previous `entry_hash` and the count are kept: memory does not grow with the log (TC-32).
 - For each row, in this order: `format_version` = 1, else `UNKNOWN_FORMAT`; `seq` = previous + 1 (1 for the first), else `SEQ_GAP`; `prev_hash` = previous `entry_hash` (genesis value for the first), else `BROKEN_LINK`; `compute_entry_hash` over the 13 hashed fields = stored `entry_hash`, else `HASH_MISMATCH`. A row that cannot be hashed (for instance `attrs` holding a JSON list or a decimal, written by an administrator) is a `HASH_MISMATCH`, expected value `not computable (rule <rule>)`.
 - The row check is a pure function over an iterator of rows (`check_rows`), so its order and its edge cases are tested without a database, on Linux and macOS.
-- Expected and found values for each type: `UNKNOWN_FORMAT` 1 / found version; `SEQ_GAP` expected seq / found seq; `BROKEN_LINK` previous `entry_hash` / stored `prev_hash`; `HASH_MISMATCH` recomputed / stored `entry_hash`. Only integers and hashes are ever printed, never a field value of an entry (rule 2).
+- Expected and found values for each type: `UNKNOWN_FORMAT` 1 / found version; `SEQ_GAP` expected seq / found seq; `BROKEN_LINK` previous `entry_hash` / stored `prev_hash`; `HASH_MISMATCH` recomputed / stored `entry_hash`. Only integers and hashes are ever printed, never a field value of an entry (rule 2). `prev_hash` and `entry_hash` are free text in a tampered row: a found value is printed only if it matches `sha256:[0-9a-f]{64}`, otherwise as `not a hash (length <n>)`, so a name or a terminal escape sequence written by an administrator is never printed. A name read from the catalogue in a `PROTECTION_MISSING` message is escaped to printable ASCII.
 
 ### Output and exit codes
 
@@ -83,9 +87,9 @@ Level critique: the CLAUDE.md table puts the command wrapper at Standard. Here t
 
 | ST | What | Level | How a bug would show |
 | --- | --- | --- | --- |
-| ST1 | `_verify.py`: session setup, role check, streamed chain check, `check_rows`, result types | Critical | `test_verify_rows.py` cases on check order fail; TC-12, TC-17, TC-18 fail; mutation checks below |
-| ST2 | `_verify.py`: protection check, items 1 to 3 and those of Q-3 | Critical | One TC-33 case per protection, each removed alone on an intact chain, must give `PROTECTION_MISSING` naming it; intact schema must give 0 |
-| ST3 | `_cli.py`, `__main__.py`, `[project.scripts]`, output, exit codes; fixtures `run_verify` and `tamper` | Critical (raised from Standard, see above) | Exit-code table tested through the installed `tracechain` command in a subprocess; secret canary never in stdout or stderr |
+| ST1 | `_verify.py`: session setup, role check, streamed chain check, `check_rows`, result types | Critical | `test_verify_rows.py` cases on check order fail; in-process `verify()` results for TC-12, TC-17, TC-18 fail; mutation checks below |
+| ST2 | `_verify.py`: protection check, items 1 to 3 and those of Q-3 | Critical | One TC-33 case per protection, each removed alone on an intact chain (checked by `check_chain`), must give an in-process `PROTECTION_MISSING` naming it; intact schema must give `Valid` |
+| ST3 | `_cli.py`, `[project.scripts]`, output, exit codes; fixtures `run_verify` and `tamper` | Critical (raised from Standard, see above) | Exit-code table tested through the installed `tracechain` command in a subprocess, TC-33 included; secret canary never in stdout or stderr |
 | ST4 | Tampering tests TC-13 to TC-16, TC-20, TC-24, TC-25 | Critical | Each test also asserts that the tamper changed the stored row (before/after read as superuser), so a no-op tamper fails; mutation checks below |
 | ST5 | `verify` added to TC-08, TC-28, TC-30, TC-31; TC-32 over 100,000 entries with duration in the report | Critical | TC-32 compares peaks at 10,000 and 100,000 entries; a mutation that loads all rows must make it fail |
 
@@ -95,18 +99,19 @@ Order: ST1, ST2, ST3, then ST4 and ST5 (both need `run_verify`). After each subt
 
 - `verify(conninfo: str) -> VerifyResult` (private) where `VerifyResult` is `Valid(count, last_seq, last_hash)` or `Anomaly(type, seq, expected, found)`; execution errors raise `VerifyError(step, detail)`, built like `JournalError` (no conninfo, no driver text, `__cause__` and `__context__` `None`).
 - Settings set with `set_config(..., true)` and read back, as in `Journal`; isolation and read-only set with `SET TRANSACTION` first and read back.
-- Tests without database: empty iterator; first row with `seq` 2; `seq` 1 with a wrong `prev_hash`; a row breaking two rules reports the first in the B7 order (four pairs); unhashable `attrs`; booleans where integers are expected (`True` is an `int`: `seq=True` must be `SEQ_GAP`, not accepted as 1).
+- Tests without database: empty iterator; first row with `seq` 2; `seq` 1 with a wrong `prev_hash`; a row breaking two rules reports the first in the B7 order (four pairs); unhashable `attrs`; booleans where integers are expected (`True` is an `int`: `seq=True` must be `SEQ_GAP` and `format_version=True` must be `UNKNOWN_FORMAT`, not accepted as 1); a found `prev_hash` holding a fictional name and `\x1b[2J` is printed as `not a hash`.
+- ST1 tests with a database assert the in-process result of `verify()` (run with the reader login, Q-2); exit codes are tested in ST3.
 
 ### ST2 details
 
 - Each protection is one query returning what was found; the Python side compares with what is expected and builds the message. No `DO` block, no function created in the database (read-only session).
-- Tests: intact schema gives 0; one case per protection, each on an intact chain of 10 entries: `DISABLE TRIGGER`, `ENABLE TRIGGER` (`O`), `ENABLE REPLICA TRIGGER` (`R`), `DROP TRIGGER` (each of the three), trigger re-created `AFTER` or `FOR EACH ROW`, trigger calling another function, `GRANT UPDATE` / `DELETE` / `TRUNCATE` / `TRIGGER` / `MAINTAIN` / `REFERENCES` to the writer, `GRANT UPDATE (status)` to the writer, `GRANT INSERT` to the reader, `GRANT UPDATE` to `PUBLIC`, writer made member of `pg_write_all_data`; and for Q-3: function replaced by an empty body, function owner changed, `SECURITY DEFINER`, RLS enabled, RLS forced, writer member of a superuser role with `INHERIT FALSE`. Each asserts exit 1, `PROTECTION_MISSING`, and the name of the protection in the message.
+- Tests (in-process `verify()`, reader login): intact schema gives `Valid`; one case per protection, each on an intact chain of 10 entries, the chain proved intact by `check_chain` in the same test: `DISABLE TRIGGER`, `ENABLE TRIGGER` (`O`), `ENABLE REPLICA TRIGGER` (`R`), `DROP TRIGGER` (each of the three), trigger re-created `AFTER`, `FOR EACH ROW`, `UPDATE OF error_code` or with `WHEN (false)`, trigger calling another function, `GRANT UPDATE` / `DELETE` / `TRUNCATE` / `TRIGGER` / `MAINTAIN` / `REFERENCES` to the writer, `GRANT UPDATE (status)` and `GRANT REFERENCES (seq)` to the writer, `GRANT INSERT` and `GRANT INSERT (seq)` to the reader, `GRANT UPDATE` and `GRANT INSERT (seq)` to `PUBLIC`, writer made member of `pg_write_all_data`, a group role dropped, the function dropped; and for Q-3: function replaced by an empty body, function owner changed, `SECURITY DEFINER`, RLS enabled, RLS forced, writer member of a superuser role with `INHERIT FALSE`, a rule `ON INSERT DO INSTEAD`, a `BEFORE INSERT FOR EACH ROW` trigger. Each asserts `PROTECTION_MISSING` and the name of the protection in the message. Roles created by the tests carry the `tracechain_` prefix, so the cleanup of `conftest.py` drops them.
 
 ### ST3 details
 
 - `tracechain verify` takes no option in V1. `run_verify(dsn) -> CompletedProcess` runs the installed `tracechain` command (found next to `sys.executable`, refused if missing) with only `TRACECHAIN_DSN`, `PATH` and `HOME` in its environment, a timeout of 120 s, and returns code, stdout and stderr.
 - `tamper(sql, params)` runs, as superuser, in one transaction: `DISABLE TRIGGER` on the three triggers, the statement, `ENABLE ALWAYS TRIGGER` on the three; then asserts the three are `A` again. Without the restore, `verify` would stop at `PROTECTION_MISSING` and never reach the chain.
-- Tests: TC-12 (output line), TC-18, TC-19 (unreachable host on a closed local port; a login role member of no role; missing `TRACECHAIN_DSN`; empty value); superuser session and writer session refused with 2 (Q-2); a canary password in the DSN never appears in stdout or stderr in any of these cases; unknown subcommand exits 2.
+- Tests: TC-12 (output line), TC-17 and TC-18 through the command, TC-19 (unreachable host on a closed local port; a login role member of no role; missing `TRACECHAIN_DSN`; empty value); superuser session and writer session refused with 2 (Q-2); one TC-33 case (`DISABLE TRIGGER`) exits 1; a canary password in the DSN never appears in stdout or stderr in any of these cases, nor with a malformed string (`password=<canary> no_equal_sign`) or an unknown option, where libpq copies a fragment of the string into its message; unknown subcommand exits 2.
 
 ### ST4 details
 
@@ -115,15 +120,15 @@ Each test builds 100 entries with `Journal` as the writer, tampers with `tamper`
 - TC-13: `status` of `seq` 50 changed: 50, `HASH_MISMATCH`.
 - TC-14: same, with its `entry_hash` recomputed by `compute_entry_hash`: 51, `BROKEN_LINK`.
 - TC-15: `seq` 50 deleted: 51, `SEQ_GAP` (expected 50).
-- TC-16: `seq` 50 to 100 shifted by one, then a new entry inserted at 50 with `prev_hash` = hash of 49 and its own hash recomputed: 51, `BROKEN_LINK`.
+- TC-16: `seq` 50 to 100 shifted by one (in one statement, `seq = seq + 1` in decreasing order is not possible in SQL, so through a negative intermediate value: `seq = -seq` then `seq = -seq + 1`, both inside `tamper`, which keeps the primary key satisfied at each statement), then a new entry inserted at 50 with `prev_hash` = hash of 49 and its own hash recomputed: 51, `BROKEN_LINK`.
 - TC-20: last 10 deleted: code 0, `entries=90 last_seq=90`. Documents the B9 limit; stays green.
 - TC-24: entry 1 and entry 100 modified (`status`); then one case per column of the 14, on entry 50, with the expected `(seq, type)` of each written in the test (for instance `seq` set to 1000: 51 `SEQ_GAP`; `prev_hash`: 50 `BROKEN_LINK`; `entry_hash`: 50 `HASH_MISMATCH`; `format_version` 2: 50 `UNKNOWN_FORMAT`; `parent_span_id` and `error_code` from null to a value and the reverse). The parameter list is checked against the table's columns read from the catalogue, so a column added later fails the test until covered.
-- TC-25: contents of 40 and 60 swapped keeping their `seq`: 40, `BROKEN_LINK`; first entry deleted: 2, `SEQ_GAP`; last entry duplicated at the end (new `seq` n + 1, same other fields): n + 1, `BROKEN_LINK`; and the same duplicate with the primary key dropped (same `seq` twice): `SEQ_GAP`.
+- TC-25: contents of 40 and 60 swapped keeping their `seq` (through a negative intermediate `seq`, as TC-16, because `entry_hash` is unique): 40, `BROKEN_LINK`; first entry deleted: 2, `SEQ_GAP`; last entry duplicated at the end (new `seq` n + 1, other fields copied, `entry_hash` recomputed for the new `seq`, so the unique constraint holds): n + 1, `BROKEN_LINK`; and an exact copy of the last entry with the primary key and the unique constraint dropped (same `seq` twice): n, `SEQ_GAP`. Each test that cannot apply its tamper fails loudly, never skips.
 
 ### ST5 details
 
 - TC-08, TC-28, TC-30, TC-31: after the existing `chain_check`, also `run_verify` as the reader, code 0 and `entries=` equal to the expected count. `check_chain` stays as an independent oracle (rule 4: the test does not trust `verify` alone).
-- TC-32: 100,000 valid entries written by a test helper with `COPY` as superuser (hashes computed with `compute_entry_hash`; `Journal` would take minutes). Memory: `verify` run in-process under `tracemalloc` at 10,000 and at 100,000 entries; the peak at 100,000 must be below 1.5 times the peak at 10,000 and below 32 MiB. Duration measured and written to the test report with `record_property` and a line of the pytest terminal summary (hook in `conftest.py`). The CLI is also run once on the 100,000 entries, code 0.
+- TC-32: 100,000 valid entries written by a test helper with `COPY` as superuser (hashes computed with `compute_entry_hash`; `Journal` would take minutes). Memory, two measures at 10,000 and at 100,000 entries: (a) `verify()` in-process with the reader login under `tracemalloc`, peak at 100,000 below 1.5 times the peak at 10,000 and below 32 MiB; (b) the `tracechain verify` command in a subprocess, its peak RSS read with `os.wait4` (`ru_maxrss`, Linux, where `db` tests run, D92), peak at 100,000 below 1.5 times the peak at 10,000. (b) catches a client-side cursor, whose whole result libpq holds in C memory that `tracemalloc` does not see. Duration measured on the command run at 100,000 (not under `tracemalloc`, which slows it down), written to the test report with `record_property` and a line of the pytest terminal summary (hook in `conftest.py`).
 
 ## Test mapping
 
@@ -146,8 +151,8 @@ Each test builds 100 entries with `Journal` as the writer, tampers with `tamper`
 
 ## Mutation checks planned (recorded in `progress.md`)
 
-- ST1: check order swapped (hash before link): TC-14 and TC-16 fail. `seq` check removed: TC-15 fails. Batch fetch replaced by `fetchall`: TC-32 fails.
-- ST2: `tgenabled` accepting `O`: the `O` case fails. Column privilege check removed: `GRANT UPDATE (status)` case fails. Function body check removed: empty-function case fails.
+- ST1: check order swapped (hash before link): TC-14 and TC-16 fail. `seq` check removed: TC-15 fails. Batch fetch replaced by `fetchall`: TC-32 fails. Named cursor replaced by a client-side cursor iterated row by row: TC-32 (b) fails. Hash format filter removed: the escape-sequence test fails.
+- ST2: `tgenabled` accepting `O`: the `O` case fails. `tgattr` check removed: `UPDATE OF error_code` case fails. `tgqual` check removed: `WHEN (false)` case fails. Column privilege check removed: `GRANT UPDATE (status)` and `GRANT INSERT (seq)` cases fail. Function body check removed: empty-function case fails.
 - ST3: anomaly mapped to exit 0: TC-13 fails. Generic `except` removed: the unexpected-error test fails (exit is not 2).
 - ST4: `tamper` without the restore of `ENABLE ALWAYS`: every ST4 test fails on `PROTECTION_MISSING`, which proves the restore is needed and checked.
 
@@ -159,12 +164,16 @@ Proposed: yes (Q-4). Why: the protection check is the trust boundary of D88, the
 
 - **Q-1 Where does `verify` get the connection?** Proposed: environment variable `TRACECHAIN_DSN` only, required; no `--dsn` option. Why: a command-line argument is readable by every user of the machine (`ps`), so a password would leak (rule 7); libpq's `service=` and `.pgpass` still work through the variable. Alternative: also accept `--dsn`, with a warning.
 - **Q-2 Does `verify` refuse a session that can write?** Proposed: yes; a superuser, or a role with any privilege other than `SELECT` on the table, gets exit 2. Why: B7 says `verify` reads with the reader role; deny by default makes it explicit instead of silently accepting an administrator account. Alternative: accept any role that can read the table.
-- **Q-3 How far does the protection check go?** Proposed: the three contract items done fully (trigger definition and mode `A`, privileges counted through memberships and column grants) plus three extensions: the trigger function (owner, body, security), row level security, and memberships of the three group roles. Everything else in the s03 list goes to `docs/deferred.md`. Why: each extension closes a way to change or hide rows while the contract items still pass; the rest is either already caught by the hash chain or never read (`FROM ONLY`). Alternative A: contract items only (the function replaced by an empty body then passes). Alternative B: the full s03 list (about twice the catalogue queries and tests).
+- **Q-3 How far does the protection check go?** Proposed: the three contract items done fully (exact trigger definition and mode `A`, privileges counted through memberships and column grants) plus four extensions: the trigger function (owner, body, security), row level security, memberships of the three group roles, and rules and other non-internal triggers (item 7). The rest of the s03 list goes to `docs/deferred.md`. Why: each extension closes a way to change, hide or divert entries while the contract items still pass; the rest breaks the hash chain or is never read (`FROM ONLY`). Alternative A: contract items only (an empty trigger function then passes). Alternative B: without item 7 (a diverting rule then passes, as an administrator action of class B9). Alternative C: the full s03 list, structure and ownership included (about twice the queries and tests).
 - **Q-4 Security review:** yes (see above).
 
 ## Notes for s05 (no action in s04)
 
 - `examples/tamper.py` can reuse the bypass-and-restore order of the `tamper` fixture; without the restore, `verify` reports `PROTECTION_MISSING` instead of pointing to the row.
 - README: document `TRACECHAIN_DSN`, the output lines and the exit codes.
+
+## Plan review
+
+plan-reviewer verdict: VALIDÉ AVEC RÉSERVES. All twelve reserves taken into this version: exact trigger definition (`tgtype`, `tgattr`, `tgqual`, `tgfoid`); column privileges for the four column-level privileges; TC-32 also measures the RSS of the command (a client-side cursor passes `tracemalloc`); found values filtered to the hash format; TC-16 and TC-25 tampers that the unique keys allow; ST1 and ST2 tests on the in-process result, exit codes in ST3; snapshot statement corrected; Q-3 justification corrected and item 7 added as the recommended option; existence checked before privileges; more canary cases; `check_chain` in each TC-33 case; `format_version=True`; `MAINTAIN` on PostgreSQL 16 and no `__main__.py` (review.md R10, R11).
 
 Known errors to apply (`.claude/ERRORS.md`): E01 (`rtk proxy` for any `git diff`, `cat` or `curl` output sent to a file or another tool); E02 (insertions in test files anchored on the first decorator or a blank line).
