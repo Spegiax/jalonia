@@ -6,8 +6,8 @@ Task start (UTC): 2026-12-24T10:48:55Z.
 | Subtask | Level | Status | Commit |
 | --- | --- | --- | --- |
 | ST1 - Canonical form | Critical | Done | f6b11e5 |
-| ST2 - Entry model, validation and hash | Critical | Done | - |
-| ST3 - Cross-platform determinism tests | Critical | To do | - |
+| ST2 - Entry model, validation and hash | Critical | Done | 0c92cfd |
+| ST3 - Cross-platform determinism tests | Critical | Done | - |
 | Before the PR: slow tests, audit, licence check, code-reviewer, security-reviewer | - | To do | - |
 
 ## Mutation checks
@@ -106,5 +106,21 @@ One line per mutation: subtask, mutation made by hand, test that failed.
 - ST2, refused text added to the reported field: `test_entry_validation.py::test_trace_id_refused[4bf92f3577b34da6a3ce929d0e0e473-format]` fails.
 - ST2, refused `attrs` key reported as `attrs.<key>`: `test_entry_validation.py::test_attrs_key_not_allowed[name]` fails.
 - ST2, equivalent mutant (no test can fail, listed so the claim stays verifiable): `[0-9]` replaced by `\d` with `re.ASCII` kept (under `re.ASCII`, `\d` is `[0-9]`; the flag is the second barrier, killed above).
+- ST3, `-E` added to `CHILD_FLAGS`: `test_determinism.py::test_golden_hashes_in_fresh_interpreters[0-0]` (and `[12345-1]`, `test_non_ascii_golden_bytes_in_c_locale`, on `ignore_environment=0`) fails.
+- ST3, `-I` added to `CHILD_FLAGS`: `test_determinism.py::test_golden_hashes_in_fresh_interpreters[12345-1]` (and `[0-0]`, `test_non_ascii_golden_bytes_in_c_locale`, on `isolated=0`) fails.
+- ST3, `prev_hash` dropped from `HASHED_FIELDS` in `_entry.py`: `test_determinism.py::test_golden_entry_hash[seq1-genesis-nulls]` (and every golden test that builds an entry, in process and in the children) fails.
+- ST3, `sort_keys=False` in `_canonical.py`: `test_determinism.py::test_golden_canonical_bytes[seq1-genesis-nulls]` (and every golden entry test) fails.
+- ST3, `ensure_ascii=True` in `_canonical.py`: `test_determinism.py::test_non_ascii_golden_bytes` (and `test_non_ascii_golden_bytes_in_c_locale`) fails.
+- ST3, one nibble of `ENTRY_2_CANONICAL_HEX` changed: `test_determinism.py::test_golden_literals_are_consistent[seq2-every-attrs-type]` (and `test_golden_canonical_bytes[seq2-every-attrs-type]`, both subprocess tests) fails.
+- ST3, one nibble of `ENTRY_3_HASH` changed: `test_determinism.py::test_golden_literals_are_consistent[seq3-denied]` (and `test_golden_entry_hash[seq3-denied]`, both subprocess tests) fails.
+- ST3, one nibble of `NON_ASCII_CANONICAL_HEX` changed: `test_determinism.py::test_non_ascii_golden_literals_are_consistent` (and both other TC-27 tests) fails.
+- ST3, child seed always `0`: `test_determinism.py::test_golden_hashes_in_fresh_interpreters[12345-1]` fails.
+- ST3, child seed unset: `test_determinism.py::test_golden_hashes_in_fresh_interpreters[0-0]` (and `[12345-1]`) fails.
+- ST3, `-X utf8=0` dropped from the TC-27 child: `test_determinism.py::test_non_ascii_golden_bytes_in_c_locale` (on `utf8_mode=0`) fails.
+- ST3, `LC_ALL` dropped from the TC-27 child environment: `test_determinism.py::test_non_ascii_golden_bytes_in_c_locale` fails.
+- ST3, reversed `attrs` entries replaced by the written order in the child input: `test_determinism.py::test_golden_hashes_in_fresh_interpreters[0-0]` (and `[12345-1]`) fails.
+- ST3, child echoes a sorted `attrs` order instead of the one received: `test_determinism.py::test_golden_hashes_in_fresh_interpreters[0-0]` (and `[12345-1]`) fails.
+- ST3, `_with_reversed_attrs` keeps the written order: `test_determinism.py::test_reversed_attrs_order_differs` (and both subprocess tests) fails.
+- ST3, equivalent mutant (no test can fail, listed so the claim stays verifiable): `PYTHONUTF8=1` added to the TC-27 child environment (`-X utf8=0` on the command line prevails over `PYTHONUTF8`, so the child runs the same).
 
 Statuses: To do, In progress, Done.
