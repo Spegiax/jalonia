@@ -122,10 +122,12 @@ ST1, then ST2, then ST3. After each subtask: lint, format check, type check (`uv
 
 Known errors to apply (`.claude/ERRORS.md`): E01, any `git diff`, `cat` or `curl` output sent to a file or another tool runs as `rtk proxy <command>` (this includes the U+2014 search and the `shasum` computation of the golden vectors); E02, in the parameterised test files, insertions are anchored on the first decorator or on a blank line, never on the `def` line of a decorated function.
 
-## Notes for s03 and s04 (no action in s02)
+## Notes for s03, s04 and s05 (no action in s02)
 
 - s03: the hash covers the `ts` text and the types of `attrs`. s03 must store `ts` as text (or rebuild it exactly with `format_ts`) and read `attrs` back with its original types (jsonb keeps integer and boolean apart; a cast would change the hash). s03 maps `attrs=None` to `{}` before `build_entry` (R5).
 - s04: `compute_entry_hash` raises only `CanonicalFormError` on a row it cannot hash; that row is tampered.
+- s03 (security review, minor 1): an `Entry` is valid at construction only; code in the same process can still change it (`object.__setattr__`, the dict behind `attrs`). `append` never accepts an `Entry` from its caller: it inserts the values of the `build_entry` made in the same call.
+- s05 (security review, minor 2): a refused value stays in the local variables of the traceback frames (the caller's frame already holds it). The threat model and the README state this limit and advise turning off local-variable capture (error-tracking SDKs, `capture_locals`, `pytest -l`) around `append`.
 
 ## Test case mapping
 
