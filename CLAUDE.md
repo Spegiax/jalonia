@@ -35,7 +35,7 @@ tracechain V1 only (D56, D58). Contract: `docs/specs/tracechain/contract-v1.md`,
 | Tests (fast) | `uv run pytest -m "not slow"` |
 | Tests (slow: concurrency, kills, restarts, 100,000 entries) | `uv run pytest -m slow` |
 | Dependency audit | pip-audit installed with `--require-hashes` from `.github/requirements/pip-audit.txt`, run over the requirements exported from `uv.lock` (see the `audit` job of `.github/workflows/ci.yml`). Stable tools only: no uv preview feature |
-| Licence check | The CI job defined in the tracechain V1 plan (fails on GPL or AGPL, allows LGPL per D86) |
+| Licence check | `uv run python scripts/check_licences.py` |
 | Test database | `docker compose -f deploy/docker-compose.yml up -d postgres`; tests read `TRACECHAIN_TEST_DSN` |
 
 Tests that prove an integrity or security property run against the real PostgreSQL, never a mock.
@@ -48,6 +48,7 @@ Tests that prove an integrity or security property run against the real PostgreS
 | Spec | `docs/specs/<brick>/sNN-<name>/spec.md` |
 | Plan | `docs/specs/<brick>/sNN-<name>/plan.md` |
 | Progress file (to resume automatically) | `docs/specs/<brick>/sNN-<name>/progress.md` |
+| Choices made by the orchestration (D95) | `docs/specs/<brick>/sNN-<name>/review.md` |
 | Status of all specs | `docs/specs/README.md` |
 | Decision log (replaces ADRs) | `docs/technical-decisions.md` |
 | Architecture | `docs/architecture.md` |
@@ -81,6 +82,8 @@ Tests that prove an integrity or security property run against the real PostgreS
 5. Before the PR: slow tests, dependency audit, licence check, then **code-reviewer**, and **security-reviewer** if the validated plan says so.
 6. The orchestration updates `docs/specs/README.md` and `progress.md`, then opens the PR to `develop`. No automatic merge.
 
+Stops for Victor (D95): only at plan review (step 2) and at the PR (step 6). Stop earlier only for: a functional choice, a dependency not in the validated plan, a change of scope, a non-negotiable rule at stake, an irreversible step, or a blocker. Every other choice is made by the orchestration, which picks the reversible option and records it in `docs/specs/<brick>/sNN-<name>/review.md` (one line per point: what was chosen, why, how to undo). The PR description links `review.md`.
+
 ## Levels
 
 | Level | Agent | In this project |
@@ -100,3 +103,4 @@ When unsure, take the higher level.
 - Each test case of the spec and the test that proves it.
 - The verdict of code-reviewer, and of security-reviewer when it ran.
 - Anything added to `docs/deferred.md`.
+- The points of `review.md`, with a link to it.
