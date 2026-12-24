@@ -798,6 +798,70 @@ def test_format_ts_out_of_range_after_conversion_refused() -> None:
     _ts_refused(datetime(1, 1, 1, 0, 30, tzinfo=timezone(timedelta(hours=1))), "range")
 
 
+_TZ_SENTINEL = "tz-sentinel-7f3a"
+
+
+class _OffsetTooLarge(tzinfo):
+    def utcoffset(self, dt: datetime | None) -> timedelta | None:
+        return timedelta(hours=25, minutes=7)
+
+    def dst(self, dt: datetime | None) -> timedelta | None:
+        return None
+
+
+class _OffsetStr(tzinfo):
+    def utcoffset(self, dt: datetime | None) -> timedelta | None:
+        return _TZ_SENTINEL  # type: ignore[return-value]
+
+    def dst(self, dt: datetime | None) -> timedelta | None:
+        return None
+
+
+class _OffsetRaises(tzinfo):
+    def utcoffset(self, dt: datetime | None) -> timedelta | None:
+        raise RuntimeError(_TZ_SENTINEL)
+
+    def dst(self, dt: datetime | None) -> timedelta | None:
+        return None
+
+
+@pytest.mark.parametrize("zone", [_OffsetTooLarge(), _OffsetStr(), _OffsetRaises()])
+def test_format_ts_faulty_tzinfo_refused(zone: tzinfo) -> None:
+    moment = datetime(2026, 12, 24, 10, 48, 55, tzinfo=zone)
+    with pytest.raises(EntryValidationError) as info:
+        format_ts(moment)
+    error = info.value
+    assert type(error) is EntryValidationError
+    assert (error.field, error.rule) == ("ts", "timezone")
+    for text in (str(error), repr(error), repr(error.args)):
+        assert _TZ_SENTINEL not in text
+        assert "25:07" not in text
+        assert "1 day" not in text
+    assert error.__cause__ is None
+    assert error.__suppress_context__ is True
+
+
+class _OffsetChanges(tzinfo):
+    """Valid offset on the first call, ``None`` afterwards."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def utcoffset(self, dt: datetime | None) -> timedelta | None:
+        self.calls += 1
+        return timedelta(hours=2) if self.calls == 1 else None
+
+    def dst(self, dt: datetime | None) -> timedelta | None:
+        return None
+
+
+def test_format_ts_reads_the_offset_once() -> None:
+    zone = _OffsetChanges()
+    moment = datetime(2026, 12, 24, 12, 48, 55, tzinfo=zone)
+    assert format_ts(moment) == "2026-12-24T10:48:55.000Z"
+    assert zone.calls == 1
+
+
 @pytest.mark.parametrize(
     ("moment", "expected"),
     [

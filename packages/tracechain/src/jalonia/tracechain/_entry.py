@@ -37,7 +37,7 @@ Rules (``rule`` attribute):
 - ``genesis``: ``prev_hash`` equal to ``GENESIS_PREV_HASH`` while ``seq`` is not 1, or
   different from it while ``seq`` is 1 (R4);
 - ``timezone``: ``format_ts`` given a naive datetime, or one whose ``utcoffset()`` is
-  ``None``;
+  ``None``, raises, or returns a value ``datetime`` refuses;
 - ``mismatch``: an ``Entry`` built directly with an ``entry_hash`` that is not the hash
   of its fields (R14).
 """
@@ -304,7 +304,7 @@ def _validated_fields(
     }
 
 
-def compute_entry_hash(fields: Mapping[str, object]) -> str:
+def compute_entry_hash(fields: dict[str, object]) -> str:
     """Return ``"sha256:"`` + hex SHA-256 of the canonical form of ``fields``.
 
     ``fields`` must be an exact ``dict`` holding exactly the 13 ``HASHED_FIELDS``. Only
@@ -312,7 +312,8 @@ def compute_entry_hash(fields: Mapping[str, object]) -> str:
     Any input that cannot be hashed raises ``CanonicalFormError`` and nothing else
     (R15): rule ``type`` if ``fields`` is not an exact ``dict``, ``key_type`` for a key
     that is not an exact ``str``, ``field_set`` for a missing field, an extra field or
-    ``entry_hash`` itself, and every refusal of ``canonical_bytes``.
+    ``entry_hash`` itself, and every refusal of ``canonical_bytes``. The annotation
+    says ``dict``; the run-time check stays because callers may be untyped (R27).
     """
     if type(fields) is not dict:
         raise CanonicalFormError("type") from None
@@ -332,6 +333,12 @@ class Entry:
     recomputes ``entry_hash``, and refuses the object (field ``entry_hash``, rule
     ``mismatch``) if the given hash differs. ``attrs`` is a read-only view over a
     private copy of the dict given.
+
+    The guarantee holds at construction only. Python cannot stop code in the same
+    process from changing a frozen dataclass (``object.__setattr__``) or the dict
+    behind ``attrs``, so a consumer must never trust an ``Entry`` it did not build
+    itself in the same call: s03's ``append`` builds its own entry with
+    ``build_entry``.
     """
 
     format_version: int
@@ -462,12 +469,23 @@ def format_ts(moment: datetime) -> str:
     """
     if type(moment) is not datetime:
         raise _refuse("ts", "type") from None
-    if moment.utcoffset() is None:
-        raise _refuse("ts", "timezone") from None
+    # ``utcoffset()`` runs the caller's ``tzinfo`` code, which may raise anything or
+    # return a value that ``datetime`` refuses (``TypeError``, ``ValueError`` whose
+    # message holds the offset): every such failure is a ``timezone`` refusal.
     try:
-        utc = moment.astimezone(UTC)
+        offset = moment.utcoffset()
+    except Exception:
+        raise _refuse("ts", "timezone") from None
+    if offset is None:
+        raise _refuse("ts", "timezone") from None
+    # The conversion uses the offset read once above, so a ``tzinfo`` that answers
+    # differently on a second call cannot change the moment after the check.
+    try:
+        utc = (moment.replace(tzinfo=None) - offset).replace(tzinfo=UTC)
     except OverflowError:
         raise _refuse("ts", "range") from None
+    except ValueError, TypeError:
+        raise _refuse("ts", "timezone") from None
     return (
         f"{utc.year:04d}-{utc.month:02d}-{utc.day:02d}"
         f"T{utc.hour:02d}:{utc.minute:02d}:{utc.second:02d}"
