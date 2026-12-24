@@ -7,3 +7,4 @@ Ideas kept out of the current version. No design work on them before the current
 | Retention: segments defined by an explicit `seq` range (first and last), sealed by a closing entry, purged by whole ranges. The V2 spec will set the bounds, the sealing and verification after a purge | D89 | 2026-12-22 |
 | Reuse tracechain in another personal project, to check its usefulness and that it installs alone | P11 | 2026-12-22 |
 | Refuse a `parent_span_id` equal to its own `span_id` (trace structure check, not in format 1) | s02 plan V-3, D98 | 2026-12-24 |
+| If required status checks are added on `develop`, replace `paths-ignore` with a filter job (otherwise a documentation-only PR stays pending) | D100 | 2026-12-24 |

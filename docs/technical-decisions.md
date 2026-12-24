@@ -84,6 +84,7 @@ Statuts : « active » = acté dans la vision long terme. « repoussée en V2 »
 | D97 | 2026-12-24 | tracechain | Format 1 : aucun type par clé dans `attrs` ; toute clé autorisée accepte un entier, un booléen ou un identifiant. Le cas inverse de TC-26 est testé par la forme canonique : `1` et `True` donnent des hash différents | Contrat B4 tel qu'écrit ; aucun champ du format 1 n'attend de booléen | active |
 | D98 | 2026-12-24 | tracechain | Format 1 : `trace_id`, `span_id` et `parent_span_id` entièrement à zéro refusés ; `parent_span_id` en hexadécimal minuscule | Invalides selon W3C Trace Context, que le contrat cite ; cohérence avec `span_id` | active |
 | D99 | 2026-12-24 | Jalonia | `docs/technical-decisions.md` reste en français, par exception à la règle docs/ en anglais | Décision de Victor ; éviter de traduire l'historique des décisions | active |
+| D100 | 2026-12-24 | Jalonia | La CI ne se lance pas quand tous les fichiers modifiés sont de la documentation (docs/** ou *.md), par paths-ignore de GitHub ; tout autre fichier lance la CI complète | Économiser les runners, surtout macOS ; solution native sans code | active |
 
 ## Points ouverts
 

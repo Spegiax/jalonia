@@ -122,11 +122,15 @@ def image_problems(compose: str, workflow: str) -> list[str]:
     return [image for image in services if image != reference[0]]
 
 
+# Documentation only (D100): these two patterns on both triggers, nothing broader.
+_DOCS_ONLY = "    paths-ignore: ['docs/**', '**/*.md']"
 _EXPECTED_TRIGGERS = [
     "  pull_request:",
     "    branches: [develop]",
+    _DOCS_ONLY,
     "  push:",
     "    branches: [develop]",
+    _DOCS_ONLY,
 ]
 _EXPECTED_PERMISSIONS = ["  contents: read"]
 _PERMISSIONS_KEY = re.compile(r"\bpermissions[\"']?\s*:")
@@ -158,7 +162,11 @@ def _top_level_block(workflow: str, key: str) -> list[str] | None:
 
 
 def trigger_problems(workflow: str) -> list[str]:
-    """Only pull_request and push, both on develop: no other trigger."""
+    """Only pull_request and push, both on develop: no other trigger.
+
+    Both ignore exactly ``docs/**`` and ``**/*.md`` (D100), so a change that touches
+    any other file runs the whole CI.
+    """
     problems = []
     code = "\n".join(_code_lines(workflow))
     if re.search(r"pull_request_target|workflow_dispatch|workflow_run", code):
@@ -166,7 +174,10 @@ def trigger_problems(workflow: str) -> list[str]:
             "pull_request_target, workflow_dispatch or workflow_run is present"
         )
     if _top_level_block(workflow, "on") != _EXPECTED_TRIGGERS:
-        problems.append("the triggers are not exactly pull_request and push on develop")
+        problems.append(
+            "the triggers are not exactly pull_request and push on develop,"
+            " each with paths-ignore docs/** and **/*.md"
+        )
     return problems
 
 
@@ -718,6 +729,38 @@ _PR = "  pull_request:\n    branches: [develop]\n"
     ],
 )
 def test_a_wrong_trigger_is_reported(workflow: str) -> None:
+    assert trigger_problems(workflow) != []
+
+
+def test_ci_skips_only_documentation_changes() -> None:
+    triggers = _top_level_block(CI.read_text(encoding="utf-8"), "on")
+    assert triggers is not None
+    assert triggers.count(_DOCS_ONLY) == 2
+    assert triggers[triggers.index("  pull_request:") + 2] == _DOCS_ONLY
+    assert triggers[triggers.index("  push:") + 2] == _DOCS_ONLY
+
+
+_IGNORE = "    paths-ignore: ['docs/**', '**/*.md']\n"
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        _broken(_IGNORE, ""),
+        _broken(_IGNORE, "", 2),
+        _broken(_IGNORE, "    paths-ignore: ['**']\n"),
+        _broken(_IGNORE, "    paths-ignore: ['docs/**', '**/*.md', '**/*.py']\n"),
+        _broken(_IGNORE, "    paths-ignore: ['docs/**', '**/*.md', 'tests/**']\n"),
+        _broken(_IGNORE, "    paths-ignore: ['docs/**', '**/*.md*']\n"),
+        _broken(_IGNORE, "    paths-ignore: ['**/docs/**', '**/*.md']\n"),
+        _broken(_IGNORE, "    paths-ignore: ['docs/**', '**/*.md']\n" * 2),
+        _broken(_IGNORE, "    paths: ['packages/**']\n"),
+        _broken(_IGNORE, _IGNORE + "    paths: ['packages/**']\n"),
+        _broken(_IGNORE, '    paths-ignore: ["docs/**", "**/*.md"]\n'),
+        _broken(_IGNORE, "    paths-ignore:\n      - 'docs/**'\n      - '**/*.md'\n"),
+    ],
+)
+def test_a_broader_or_missing_docs_filter_is_reported(workflow: str) -> None:
     assert trigger_problems(workflow) != []
 
 
