@@ -157,6 +157,9 @@ def connect(dsn: RedactedDsn, what: str, *, autocommit: bool = False) -> PgConne
 # cluster with no schema tracechain and no role whose name starts with tracechain_.
 # A test that needs an extra role names it with that prefix, so it is dropped too.
 ROLE_PREFIX = "tracechain_"
+# The reset drops the schema tracechain and every tracechain_* role of the cluster: it
+# runs only on a database of this name, the one of deploy/docker-compose.yml and CI.
+TEST_DATABASE = "tracechain_test"
 WRITER_LOGIN = "tracechain_test_writer_login"
 READER_LOGIN = "tracechain_test_reader_login"
 
@@ -179,7 +182,18 @@ def _apply_schema(conn: PgConnection) -> None:
 
 
 def reset_cluster(conn: PgConnection) -> None:
-    """Drop the schema tracechain and every role whose name starts with tracechain_."""
+    """Drop the schema tracechain and every role whose name starts with tracechain_.
+
+    Deny by default: on any database other than ``TEST_DATABASE`` the test fails and
+    nothing is dropped, so a DSN naming a real database is never wiped.
+    """
+    database = conn.execute("SELECT pg_catalog.current_database()").fetchone()
+    if database != (TEST_DATABASE,):
+        pytest.fail(
+            f"{DSN_VARIABLE} must name the database {TEST_DATABASE}: the db tests drop"
+            " the schema tracechain and every tracechain_* role of the cluster",
+            pytrace=False,
+        )
     conn.execute("DROP SCHEMA IF EXISTS tracechain CASCADE")
     rows = conn.execute(
         "SELECT rolname FROM pg_catalog.pg_roles"
@@ -231,7 +245,8 @@ def pg_admin(pg_dsn: RedactedDsn) -> Generator[PgConnection]:
 
     Clean: no schema tracechain, no tracechain_* role. The schema is not applied: tests
     of the script's refusals prepare the state first. The DSN of TRACECHAIN_TEST_DSN
-    must be a superuser (the script needs one, D103); otherwise the test fails.
+    must be a superuser (the script needs one, D103) on the database tracechain_test
+    (``reset_cluster``); otherwise the test fails before anything is dropped.
     """
     conn = connect(
         pg_dsn, f"the test database named by {DSN_VARIABLE}", autocommit=True
@@ -326,7 +341,7 @@ _CHAIN_COLUMNS = (*HASHED_FIELDS, "entry_hash")
 _CHAIN_QUERY = (
     "SELECT format_version, seq, ts, trace_id, span_id, parent_span_id, actor, action,"
     " status, error_code, duration_ms, attrs, prev_hash, entry_hash"
-    " FROM tracechain.tracechain_entries ORDER BY seq"
+    " FROM ONLY tracechain.tracechain_entries ORDER BY seq"
 )
 
 

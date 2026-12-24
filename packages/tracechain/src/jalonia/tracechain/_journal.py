@@ -4,15 +4,17 @@
 (D101). One append is one transaction:
 
 1. isolation forced to ``READ COMMITTED`` and, by ``set_config`` with ``is_local``,
-   ``search_path = pg_catalog, pg_temp``, ``lock_timeout`` and
-   ``synchronous_commit = on``, over any default of the database or the role; the four
-   values are read back and checked;
+   ``search_path = pg_catalog, pg_temp``, ``lock_timeout`` and ``synchronous_commit``,
+   over any default of the database or the role; ``synchronous_commit`` is set to
+   ``on`` unless the session already uses the stronger ``remote_apply``, which is kept;
+   the four values are read back and checked;
 2. ``pg_catalog.pg_advisory_xact_lock`` on a fixed key (D105), alone in its statement;
-3. the last ``seq`` and ``entry_hash`` read in a separate statement: under
-   ``READ COMMITTED`` each statement takes a new snapshot, so this one sees the commit
-   of the previous lock holder;
+3. the last ``seq`` and ``entry_hash`` read in a separate statement, from the table
+   ``ONLY`` (never a child table): under ``READ COMMITTED`` each statement takes a new
+   snapshot, so this one sees the commit of the previous lock holder;
 4. the entry built by ``build_entry`` (never an ``Entry`` from the caller), inserted,
-   then ``COMMIT``.
+   then ``COMMIT``. The ``INSERT`` must report exactly one row: a rule or a trigger
+   that silently drops the row fails the append at step ``insert``.
 
 Every name in the SQL is schema-qualified, so a table or a function of the same name
 earlier in a role's ``search_path`` is never used. Every value is a query parameter.
@@ -62,11 +64,16 @@ _DRY_RUN_TS = "1970-01-01T00:00:00.000Z"
 """A valid ``ts`` for the validation of the caller's fields, before the real one."""
 
 # set_config with is_local true is SET LOCAL, with the value as a query parameter.
+# synchronous_commit: off, local and remote_write are weaker than on and are raised to
+# on; remote_apply is stronger and kept (current_setting gives the canonical name).
 _CONFIGURE = (
     "SELECT pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true),"
     " pg_catalog.set_config('lock_timeout', %s, true),"
-    " pg_catalog.set_config('synchronous_commit', 'on', true)"
+    " pg_catalog.set_config('synchronous_commit',"
+    " CASE pg_catalog.current_setting('synchronous_commit')"
+    " WHEN 'remote_apply' THEN 'remote_apply' ELSE 'on' END, true)"
 )
+_SYNCHRONOUS_COMMIT_ACCEPTED = frozenset({"on", "remote_apply"})
 # Read back in a separate statement; pg_settings gives lock_timeout in milliseconds.
 _READ_SETTINGS = (
     "SELECT pg_catalog.current_setting('search_path'),"
@@ -77,7 +84,7 @@ _READ_SETTINGS = (
 )
 _LOCK = "SELECT pg_catalog.pg_advisory_xact_lock(%s::pg_catalog.int8)"
 _READ_LAST = (
-    "SELECT seq, entry_hash FROM tracechain.tracechain_entries"
+    "SELECT seq, entry_hash FROM ONLY tracechain.tracechain_entries"
     " ORDER BY seq DESC LIMIT 1"
 )
 _INSERT = (
@@ -252,13 +259,14 @@ class Journal:
             step = "configure"
             conn.execute(_CONFIGURE, (str(self._lock_timeout_ms),))
             settings = conn.execute(_READ_SETTINGS).fetchone()
-            expected = (
-                "pg_catalog, pg_temp",
-                str(self._lock_timeout_ms),
-                "on",
-                "read committed",
-            )
-            if settings != expected:
+            if (
+                settings is None
+                or len(settings) != 4
+                or settings[0] != "pg_catalog, pg_temp"
+                or settings[1] != str(self._lock_timeout_ms)
+                or settings[2] not in _SYNCHRONOUS_COMMIT_ACCEPTED
+                or settings[3] != "read committed"
+            ):
                 return _Failure(step, "session settings not applied")
 
             step = "lock"
@@ -301,7 +309,7 @@ class Journal:
                 )
 
             step = "insert"
-            conn.execute(
+            inserted = conn.execute(
                 _INSERT,
                 (
                     entry.format_version,
@@ -320,6 +328,10 @@ class Journal:
                     entry.entry_hash,
                 ),
             )
+            # A rule (DO INSTEAD NOTHING) or a BEFORE trigger returning NULL drops the
+            # row without an error: anything but exactly one row is a failure.
+            if inserted.rowcount != 1:
+                return _Failure(step, "row not written")
 
             step = "commit"
             conn.commit()

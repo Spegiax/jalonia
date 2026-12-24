@@ -121,7 +121,12 @@ def open_conn(dsn: Dsn, *, autocommit: bool) -> PgConnection:
     pytest.fail(message, pytrace=False)
 
 
-def insert_entry(conn: PgConnection, seq: int, prev_hash: str) -> Entry:
+def insert_entry(
+    conn: PgConnection,
+    seq: int,
+    prev_hash: str,
+    table: str = "tracechain.tracechain_entries",
+) -> Entry:
     entry = build_entry(
         format_version=1,
         seq=seq,
@@ -139,7 +144,9 @@ def insert_entry(conn: PgConnection, seq: int, prev_hash: str) -> Entry:
     )
     values: list[object] = [getattr(entry, column) for column in COLUMNS]
     values[COLUMNS.index("attrs")] = Jsonb(dict(entry.attrs))
-    conn.execute(INSERT_ENTRY, values)
+    conn.execute(
+        INSERT_ENTRY.replace("tracechain.tracechain_entries", table).encode(), values
+    )
     return entry
 
 
@@ -751,6 +758,97 @@ def test_commit_failure_raises_append_outcome_unknown(
     assert info.value.step == "commit"
     assert_no_chained_error(info.value)
     assert count(pg_admin) == 0
+
+
+# Security review I1: an INSERT that writes no row is a failure, never a success.
+
+DROPPED_INSERTS = {
+    "rule-do-instead-nothing": [
+        "CREATE RULE test_insert_nothing AS ON INSERT TO tracechain.tracechain_entries"
+        " DO INSTEAD NOTHING"
+    ],
+    "trigger-returning-null": [
+        "CREATE FUNCTION tracechain.test_drop_row() RETURNS trigger LANGUAGE plpgsql"
+        " AS $$ BEGIN RETURN NULL; END $$",
+        "CREATE TRIGGER test_drop_row BEFORE INSERT ON tracechain.tracechain_entries"
+        " FOR EACH ROW EXECUTE FUNCTION tracechain.test_drop_row()",
+    ],
+}
+
+
+@pytest.mark.parametrize("case", DROPPED_INSERTS)
+def test_insert_that_writes_no_row_raises_and_writes_nothing(
+    pg_admin: PgConnection, writer_journal: Journal, case: str
+) -> None:
+    append(writer_journal)
+    for statement in DROPPED_INSERTS[case]:
+        pg_admin.execute(statement.encode())
+    before = pg_admin.execute(SELECT_ROWS).fetchall()
+
+    with pytest.raises(JournalError) as info:
+        append(writer_journal)
+
+    assert type(info.value) is JournalError
+    assert (info.value.step, info.value.detail) == ("insert", "row not written")
+    assert_no_chained_error(info.value)
+    assert pg_admin.execute(SELECT_ROWS).fetchall() == before
+    assert count(pg_admin) == 1
+
+
+# Security review I2: the last entry is read from the table only, never a child table.
+
+
+def test_last_entry_is_read_from_the_table_only(
+    pg_admin: PgConnection, writer_journal: Journal, chain_check: ChainCheck
+) -> None:
+    # A child table holding seq 41; its rows are part of a read of the parent table.
+    pg_admin.execute(
+        "CREATE TABLE tracechain.test_child () INHERITS (tracechain.tracechain_entries)"
+    )
+    insert_entry(pg_admin, 41, OTHER_HASH, table="tracechain.test_child")
+    # The child row is visible through the parent: the test is not vacuous.
+    assert count(pg_admin) == 1
+
+    entry = append(writer_journal)
+
+    assert (entry.seq, entry.prev_hash) == (1, GENESIS_PREV_HASH)
+    assert chain_check() == 1
+
+
+# Security review M3: synchronous_commit is raised to on, never lowered.
+
+SYNCHRONOUS_COMMIT = {
+    "off": "on",
+    "local": "on",
+    "remote_write": "on",
+    "on": "on",
+    "remote_apply": "remote_apply",
+}
+
+
+@pytest.mark.parametrize("role_value", SYNCHRONOUS_COMMIT)
+def test_synchronous_commit_is_raised_to_on_and_remote_apply_is_kept(
+    pg_admin: PgConnection,
+    pg_tracechain: TracechainDsns,
+    chain_check: ChainCheck,
+    role_value: str,
+) -> None:
+    # Without synchronous standbys, remote_apply is accepted and commits as on does.
+    for statement in PROBE_STATEMENTS:
+        pg_admin.execute(statement.encode())
+    role = pg_tracechain.writer_login
+    set_role_default(pg_admin, role, "synchronous_commit", role_value)
+    with open_conn(pg_tracechain.writer, autocommit=True) as probe:
+        assert probe.execute("SHOW synchronous_commit").fetchone() == (role_value,)
+    journal = Journal(pg_tracechain.writer.reveal(), lock_timeout_ms=2500)
+
+    append(journal)
+
+    probes = pg_admin.execute(
+        "SELECT synchronous_commit FROM tracechain.test_probe"
+    ).fetchall()
+    assert probes == [(SYNCHRONOUS_COMMIT[role_value],)]
+    assert chain_check() == 1
 
 
 # Journal arguments.

@@ -205,7 +205,7 @@ def catalogue(conn: PgConnection) -> dict[str, list[tuple[object, ...]]]:
         "relations": (
             "SELECT c.relname, c.relkind, c.relpersistence,"
             " pg_catalog.pg_get_userbyid(c.relowner), c.relacl::text,"
-            " c.relrowsecurity"
+            " c.relrowsecurity, c.relforcerowsecurity"
             " FROM pg_catalog.pg_class AS c"
             " JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace"
             " WHERE n.nspname = 'tracechain' ORDER BY c.relname",
@@ -236,6 +236,25 @@ def catalogue(conn: PgConnection) -> dict[str, list[tuple[object, ...]]]:
             " JOIN pg_catalog.pg_class AS c ON c.oid = t.tgrelid"
             " JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace"
             " WHERE n.nspname = 'tracechain' ORDER BY 1",
+            None,
+        ),
+        "rules": (
+            "SELECT c.relname, w.rulename, pg_catalog.pg_get_ruledef(w.oid)"
+            " FROM pg_catalog.pg_rewrite AS w"
+            " JOIN pg_catalog.pg_class AS c ON c.oid = w.ev_class"
+            " JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace"
+            " WHERE n.nspname = 'tracechain' ORDER BY 1, 2",
+            None,
+        ),
+        "inherits": (
+            "SELECT i.inhrelid::regclass::text, i.inhparent::regclass::text"
+            " FROM pg_catalog.pg_inherits AS i"
+            " JOIN pg_catalog.pg_class AS c ON c.oid = i.inhrelid"
+            " JOIN pg_catalog.pg_class AS p ON p.oid = i.inhparent"
+            " JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace"
+            " JOIN pg_catalog.pg_namespace AS pn ON pn.oid = p.relnamespace"
+            " WHERE n.nspname = 'tracechain' OR pn.nspname = 'tracechain'"
+            " ORDER BY 1, 2",
             None,
         ),
         "functions": (
@@ -736,7 +755,10 @@ def test_script_refused_when_not_run_by_a_superuser(
 
 
 @pytest.mark.parametrize("applied", [False, True], ids=["clean", "applied"])
-@pytest.mark.parametrize("attribute", ["SUPERUSER", "BYPASSRLS", "LOGIN"])
+@pytest.mark.parametrize(
+    "attribute",
+    ["SUPERUSER", "BYPASSRLS", "LOGIN", "CREATEROLE", "CREATEDB", "REPLICATION"],
+)
 @pytest.mark.parametrize("role", GROUP_ROLES)
 def test_script_refused_when_a_role_has_a_forbidden_attribute(
     pg_admin: PgConnection,
@@ -753,7 +775,10 @@ def test_script_refused_when_a_role_has_a_forbidden_attribute(
         pg_admin.execute(sql.SQL("CREATE ROLE {} {}").format(name, sql.SQL(attribute)))
 
     assert_script_refused(
-        apply_schema, pg_admin, f"role {role} exists with SUPERUSER, BYPASSRLS or LOGIN"
+        apply_schema,
+        pg_admin,
+        f"role {role} exists with SUPERUSER, BYPASSRLS, LOGIN, CREATEROLE, CREATEDB"
+        " or REPLICATION",
     )
 
 
@@ -951,6 +976,188 @@ def test_script_refusal_keeps_existing_rows(
 
     assert_script_refused(apply_schema, pg_admin, KEYS_DIFFER)
     assert len(rows(pg_admin)) == 1
+
+
+# Security review I3: the three roles are members of no role.
+
+SUPERUSER_GROUP = "tracechain_test_superuser_group"
+OTHER_GROUPS = {
+    "pg-write-all-data": ([], "pg_write_all_data"),
+    "superuser-role": (
+        [f"CREATE ROLE {SUPERUSER_GROUP} SUPERUSER NOLOGIN"],
+        SUPERUSER_GROUP,
+    ),
+    "plain-role": ([f"CREATE ROLE {INTRUDER} NOLOGIN"], INTRUDER),
+}
+
+
+@pytest.mark.parametrize("applied", [False, True], ids=["clean", "applied"])
+@pytest.mark.parametrize("group", OTHER_GROUPS)
+@pytest.mark.parametrize("role", GROUP_ROLES)
+def test_script_refused_when_a_role_is_member_of_another_role(
+    pg_admin: PgConnection,
+    apply_schema: ApplySchema,
+    role: str,
+    group: str,
+    applied: bool,
+) -> None:
+    if applied:
+        apply_schema(pg_admin)
+    else:
+        pg_admin.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(role)))
+    statements, group_role = OTHER_GROUPS[group]
+    run(pg_admin, [*statements, f"GRANT {group_role} TO {role}"])
+
+    assert_script_refused(
+        apply_schema, pg_admin, f"role {role} is a member of another role"
+    )
+
+
+# Security review I2: what the script would leave in place is refused, not kept.
+
+OTHER_ROLES = (
+    "a role other than tracechain_owner, tracechain_writer and tracechain_reader"
+)
+HAS_A_RULE = "tracechain.tracechain_entries has a rule"
+HAS_A_TRIGGER = "tracechain.tracechain_entries has a trigger other than the three"
+HAS_RLS = "tracechain.tracechain_entries has row level security enabled or forced"
+HAS_INHERITANCE = "tracechain.tracechain_entries has a parent or a child table"
+TABLE_GRANT = f"tracechain.tracechain_entries grants a privilege to {OTHER_ROLES}"
+SCHEMA_GRANT = f"schema tracechain grants a privilege to {OTHER_ROLES}"
+DROP_ROW_FUNCTION = (
+    "CREATE FUNCTION tracechain.test_drop_row() RETURNS trigger LANGUAGE plpgsql"
+    " AS $$ BEGIN RETURN NULL; END $$"
+)
+DROP_ROW_TRIGGER = (
+    f"CREATE TRIGGER test_drop_row BEFORE INSERT ON {TABLE}"
+    " FOR EACH ROW EXECUTE FUNCTION tracechain.test_drop_row()"
+)
+CREATE_INTRUDER = f"CREATE ROLE {INTRUDER} NOLOGIN"
+LEFT_IN_PLACE = {
+    "rule-insert-instead-nothing": (
+        [f"CREATE RULE test_insert_nothing AS ON INSERT TO {TABLE} DO INSTEAD NOTHING"],
+        HAS_A_RULE,
+    ),
+    "rule-update-also-notify": (
+        [
+            f"CREATE RULE test_notify AS ON UPDATE TO {TABLE}"
+            " DO ALSO NOTIFY test_channel"
+        ],
+        HAS_A_RULE,
+    ),
+    "trigger-before-insert-returning-null": (
+        [DROP_ROW_FUNCTION, DROP_ROW_TRIGGER],
+        HAS_A_TRIGGER,
+    ),
+    "trigger-extra-disabled": (
+        [
+            DROP_ROW_FUNCTION,
+            DROP_ROW_TRIGGER,
+            f"ALTER TABLE {TABLE} DISABLE TRIGGER test_drop_row",
+        ],
+        HAS_A_TRIGGER,
+    ),
+    "constraint-trigger": (
+        [
+            DROP_ROW_FUNCTION,
+            f"CREATE CONSTRAINT TRIGGER test_drop_row AFTER INSERT ON {TABLE}"
+            " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW"
+            " EXECUTE FUNCTION tracechain.test_drop_row()",
+        ],
+        HAS_A_TRIGGER,
+    ),
+    "rls-enabled": ([f"ALTER TABLE {TABLE} ENABLE ROW LEVEL SECURITY"], HAS_RLS),
+    "rls-forced-only": ([f"ALTER TABLE {TABLE} FORCE ROW LEVEL SECURITY"], HAS_RLS),
+    "parent-table": (
+        [
+            "CREATE TABLE tracechain.test_parent ()",
+            f"ALTER TABLE {TABLE} INHERIT tracechain.test_parent",
+        ],
+        HAS_INHERITANCE,
+    ),
+    "child-table": (
+        [f"CREATE TABLE tracechain.test_child () INHERITS ({TABLE})"],
+        HAS_INHERITANCE,
+    ),
+    "table-select-to-other-role": (
+        [CREATE_INTRUDER, f"GRANT SELECT ON {TABLE} TO {INTRUDER}"],
+        TABLE_GRANT,
+    ),
+    "table-trigger-to-other-role": (
+        [CREATE_INTRUDER, f"GRANT TRIGGER ON {TABLE} TO {INTRUDER}"],
+        TABLE_GRANT,
+    ),
+    "table-select-to-a-login-member": (
+        [f"GRANT SELECT ON {TABLE} TO {WRITER_LOGIN}"],
+        TABLE_GRANT,
+    ),
+    "column-select-to-other-role": (
+        [CREATE_INTRUDER, f"GRANT SELECT (actor) ON {TABLE} TO {INTRUDER}"],
+        TABLE_GRANT,
+    ),
+    "schema-usage-to-other-role": (
+        [CREATE_INTRUDER, f"GRANT USAGE ON SCHEMA tracechain TO {INTRUDER}"],
+        SCHEMA_GRANT,
+    ),
+    "schema-create-to-other-role": (
+        [CREATE_INTRUDER, f"GRANT CREATE ON SCHEMA tracechain TO {INTRUDER}"],
+        SCHEMA_GRANT,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", LEFT_IN_PLACE)
+def test_script_refused_when_the_table_has_what_the_script_would_keep(
+    pg_admin: PgConnection,
+    apply_schema: ApplySchema,
+    pg_tracechain: TracechainDsns,
+    pg_writer: PgConnection,
+    case: str,
+) -> None:
+    insert_entry(pg_writer)
+    statements, reason = LEFT_IN_PLACE[case]
+    run(pg_admin, statements)
+
+    assert_script_refused(apply_schema, pg_admin, reason)
+    assert len(rows(pg_admin)) == 1
+
+
+def test_replay_accepts_the_internal_triggers_of_a_foreign_key(
+    pg_admin: PgConnection,
+    apply_schema: ApplySchema,
+    pg_tracechain: TracechainDsns,
+    pg_writer: PgConnection,
+) -> None:
+    # A foreign key of another table adds internal triggers to the referenced table;
+    # they cannot drop rows of the log and the script must not refuse them.
+    insert_entry(pg_writer)
+    pg_admin.execute(
+        f"CREATE TABLE tracechain.test_reference (seq bigint REFERENCES {TABLE} (seq))"
+    )
+    internal = scalar(
+        pg_admin,
+        "SELECT count(*) FROM pg_catalog.pg_trigger"
+        " WHERE tgrelid = pg_catalog.to_regclass(%s) AND tgisinternal",
+        (TABLE,),
+    )
+    assert internal != 0
+    before = catalogue(pg_admin)
+
+    apply_schema(pg_admin)
+
+    assert catalogue(pg_admin) == before
+    assert_catalogue_facts_but_internal_triggers(pg_admin)
+
+
+def assert_catalogue_facts_but_internal_triggers(conn: PgConnection) -> None:
+    """The three triggers of the script are present, enabled always, and nothing else
+    that is not internal."""
+    triggers = conn.execute(
+        "SELECT tgname, tgenabled, tgtype::integer FROM pg_catalog.pg_trigger"
+        " WHERE tgrelid = pg_catalog.to_regclass(%s) AND NOT tgisinternal",
+        (TABLE,),
+    ).fetchall()
+    assert set(triggers) == EXPECTED_TRIGGERS
 
 
 # The packaged script.

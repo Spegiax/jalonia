@@ -11,9 +11,12 @@
 --
 -- Deny by default: the script raises SQLSTATE TC002 and changes nothing if it is not
 -- run by a superuser, if the schema, the table or the trigger function exists with
--- another owner, if one of the three roles exists with SUPERUSER, BYPASSRLS or LOGIN,
--- if the writer or the reader is a member of the owner, if the reader is a member of
--- the writer, or if the existing table does not have exactly the structure below.
+-- another owner, if one of the three roles exists with SUPERUSER, BYPASSRLS, LOGIN,
+-- CREATEROLE, CREATEDB or REPLICATION or is a member of any role, if the existing
+-- table does not have exactly the structure below, or if it has a rule, a trigger
+-- other than the three below, row level security, a parent or a child table, or if
+-- the table, one of its columns or the schema grants a privilege to a role other than
+-- the three (privileges of PUBLIC are revoked below, not refused).
 --
 -- The triggers raise SQLSTATE TC001 for UPDATE, DELETE and TRUNCATE, for every role,
 -- superuser included (D102). No password and no login role here (D103): login
@@ -38,9 +41,11 @@ BEGIN
     FOREACH role_name IN ARRAY ARRAY['tracechain_owner', 'tracechain_writer', 'tracechain_reader'] LOOP
         IF EXISTS (
             SELECT 1 FROM pg_catalog.pg_roles AS r
-            WHERE r.rolname = role_name AND (r.rolsuper OR r.rolbypassrls OR r.rolcanlogin)
+            WHERE r.rolname = role_name
+                AND (r.rolsuper OR r.rolbypassrls OR r.rolcanlogin
+                    OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication)
         ) THEN
-            RAISE EXCEPTION 'tracechain schema refused: role % exists with SUPERUSER, BYPASSRLS or LOGIN', role_name
+            RAISE EXCEPTION 'tracechain schema refused: role % exists with SUPERUSER, BYPASSRLS, LOGIN, CREATEROLE, CREATEDB or REPLICATION', role_name
                 USING ERRCODE = 'TC002';
         END IF;
     END LOOP;
@@ -62,6 +67,21 @@ BEGIN
         RAISE EXCEPTION 'tracechain schema refused: role tracechain_reader is a member of tracechain_writer'
             USING ERRCODE = 'TC002';
     END IF;
+
+    -- The three roles are members of no role at all: a membership of a predefined
+    -- role (pg_write_all_data) or of a superuser role would add privileges that the
+    -- grants below do not show. Checked after the cases above, which name the role.
+    FOREACH role_name IN ARRAY ARRAY['tracechain_owner', 'tracechain_writer', 'tracechain_reader'] LOOP
+        IF EXISTS (
+            SELECT 1
+            FROM pg_catalog.pg_auth_members AS a
+            JOIN pg_catalog.pg_roles AS r ON r.oid = a.member
+            WHERE r.rolname = role_name
+        ) THEN
+            RAISE EXCEPTION 'tracechain schema refused: role % is a member of another role', role_name
+                USING ERRCODE = 'TC002';
+        END IF;
+    END LOOP;
 
     SELECT r.rolname INTO found_owner
     FROM pg_catalog.pg_namespace AS n
@@ -136,7 +156,9 @@ CREATE TABLE IF NOT EXISTS tracechain.tracechain_entries (
 );
 
 -- 4. Structure check. CREATE TABLE IF NOT EXISTS alone would accept an existing table
--- without these protections and report success.
+-- without these protections and report success. Also refused, because the script would
+-- leave them in place: a rule, a trigger other than the three of step 5, row level
+-- security, inheritance, and a privilege granted to a role other than the three.
 DO $structure$
 DECLARE
     table_oid oid;
@@ -199,6 +221,72 @@ BEGIN
     ) AS k;
     IF keys IS DISTINCT FROM ARRAY['p seq', 'u entry_hash'] THEN
         RAISE EXCEPTION 'tracechain schema refused: tracechain.tracechain_entries needs exactly a primary key on seq and a unique constraint on entry_hash'
+            USING ERRCODE = 'TC002';
+    END IF;
+
+    -- A rule (DO INSTEAD NOTHING on INSERT, for instance) rewrites the statements.
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite AS w WHERE w.ev_class = table_oid) THEN
+        RAISE EXCEPTION 'tracechain schema refused: tracechain.tracechain_entries has a rule'
+            USING ERRCODE = 'TC002';
+    END IF;
+
+    -- Internal triggers (foreign keys of other tables) are left out; any other trigger,
+    -- enabled or not, could drop or change rows. The three of step 5 are replaced.
+    IF EXISTS (
+        SELECT 1 FROM pg_catalog.pg_trigger AS t
+        WHERE t.tgrelid = table_oid AND NOT t.tgisinternal
+            AND t.tgname NOT IN ('tracechain_entries_no_update',
+                'tracechain_entries_no_delete', 'tracechain_entries_no_truncate')
+    ) THEN
+        RAISE EXCEPTION 'tracechain schema refused: tracechain.tracechain_entries has a trigger other than the three of the script'
+            USING ERRCODE = 'TC002';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class AS c
+        WHERE c.oid = table_oid AND (c.relrowsecurity OR c.relforcerowsecurity)
+    ) THEN
+        RAISE EXCEPTION 'tracechain schema refused: tracechain.tracechain_entries has row level security enabled or forced'
+            USING ERRCODE = 'TC002';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM pg_catalog.pg_inherits AS i
+        WHERE i.inhrelid = table_oid OR i.inhparent = table_oid
+    ) THEN
+        RAISE EXCEPTION 'tracechain schema refused: tracechain.tracechain_entries has a parent or a child table'
+            USING ERRCODE = 'TC002';
+    END IF;
+
+    -- Grantee 0 is PUBLIC: its privileges are revoked in step 6, so they are not refused.
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_class AS c,
+            LATERAL pg_catalog.aclexplode(c.relacl) AS x
+        WHERE c.oid = table_oid AND x.grantee <> 0
+            AND x.grantee NOT IN (SELECT r.oid FROM pg_catalog.pg_roles AS r
+                WHERE r.rolname IN ('tracechain_owner', 'tracechain_writer', 'tracechain_reader'))
+    ) OR EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_attribute AS a,
+            LATERAL pg_catalog.aclexplode(a.attacl) AS x
+        WHERE a.attrelid = table_oid AND a.attnum > 0 AND x.grantee <> 0
+            AND x.grantee NOT IN (SELECT r.oid FROM pg_catalog.pg_roles AS r
+                WHERE r.rolname IN ('tracechain_owner', 'tracechain_writer', 'tracechain_reader'))
+    ) THEN
+        RAISE EXCEPTION 'tracechain schema refused: tracechain.tracechain_entries grants a privilege to a role other than tracechain_owner, tracechain_writer and tracechain_reader'
+            USING ERRCODE = 'TC002';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_namespace AS n,
+            LATERAL pg_catalog.aclexplode(n.nspacl) AS x
+        WHERE n.nspname = 'tracechain' AND x.grantee <> 0
+            AND x.grantee NOT IN (SELECT r.oid FROM pg_catalog.pg_roles AS r
+                WHERE r.rolname IN ('tracechain_owner', 'tracechain_writer', 'tracechain_reader'))
+    ) THEN
+        RAISE EXCEPTION 'tracechain schema refused: schema tracechain grants a privilege to a role other than tracechain_owner, tracechain_writer and tracechain_reader'
             USING ERRCODE = 'TC002';
     END IF;
 END

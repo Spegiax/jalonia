@@ -5,10 +5,11 @@ Task start (UTC): 2026-12-24T14:11:54Z.
 
 | Subtask | Level | Status | Commit |
 | --- | --- | --- | --- |
-| ST1 - Schema, roles, triggers | Critical | Done | - |
-| ST2 - Journal.append | Critical | Done | - |
-| ST3 - Concurrency and kill tests | Critical | Done | - |
-| ST4 - Restart test and CI restart command | Standard | Done | - |
+| ST1 - Schema, roles, triggers | Critical | Done | 8beffa0 |
+| ST2 - Journal.append | Critical | Done | 212c663 |
+| ST3 - Concurrency and kill tests | Critical | Done | 6fe87db |
+| ST4 - Restart test and CI restart command | Standard | Done | 7a5a1c3 |
+| Review fixes (security review I1 to I3, M1, M3; code review B1) | Critical | Done | - |
 
 ## Mutation checks
 
@@ -36,3 +37,18 @@ One line per mutation: subtask, mutation made by hand, test that failed.
 - ST3, `autocommit=True` in `psycopg.connect` (each statement commits alone, so the lock ends with its statement and the `INSERT` commits even if the client dies): every append fails at step `configure` (read-back of the local settings); with the read-back check also disabled, the three ST3 tests fail (TC-28: the child never holds the lock in the trigger and exits 0, its row committed; TC-08 and TC-31: `UniqueViolation`).
 - ST4, restart command replaced by a no-op (`TRACECHAIN_TEST_PG_RESTART=true`): `test_tc29_appends_continue_after_a_database_restart` fails on the unchanged `pg_postmaster_start_time()`.
 - ST4, `TRACECHAIN_TEST_PG_RESTART` unset: `test_tc29_*` ends in a setup error ("is not set"), not a skip; same with a blank value.
+- Review fix I1, `rowcount` check after the `INSERT` removed: `test_insert_that_writes_no_row_raises_and_writes_nothing[rule-do-instead-nothing|trigger-returning-null]` fail (the append reports success, no row written).
+- Review fix I2, `ONLY` removed from the last-row query of `_journal.py`: `test_last_entry_is_read_from_the_table_only` fails (seq 42 read from the child table); `ONLY` removed from the chain query of `conftest.py`: the same test fails in `check_chain` (seq 41 of the child).
+- Review fix I2, rule check (`pg_rewrite`) disabled: `test_script_refused_when_the_table_has_what_the_script_would_keep[rule-insert-instead-nothing|rule-update-also-notify]` fail.
+- Review fix I2, extra-trigger check disabled: `test_script_refused_when_the_table_has_what_the_script_would_keep[trigger-before-insert-returning-null|trigger-extra-disabled|constraint-trigger]` fail; `NOT t.tgisinternal` removed: `test_replay_accepts_the_internal_triggers_of_a_foreign_key` fails.
+- Review fix I2, row level security check disabled: `[rls-enabled]` and `[rls-forced-only]` fail; `relforcerowsecurity` removed alone: `[rls-forced-only]` fails.
+- Review fix I2, inheritance check disabled: `[parent-table]` and `[child-table]` fail.
+- Review fix I2, table ACL check disabled: `[table-select-to-other-role]`, `[table-trigger-to-other-role]` and `[table-select-to-a-login-member]` fail; column ACL check disabled: `[column-select-to-other-role]` fails; schema ACL check disabled: `[schema-usage-to-other-role]` and `[schema-create-to-other-role]` fail.
+- Review fix I3, membership check (`pg_auth_members`) disabled: the 18 `test_script_refused_when_a_role_is_member_of_another_role[*]` fail; `CREATEROLE`, `CREATEDB` and `REPLICATION` removed from the attribute check: the 18 new cases of `test_script_refused_when_a_role_has_a_forbidden_attribute[*-CREATEROLE|CREATEDB|REPLICATION-*]` fail.
+- Review fix M1, database name check of `reset_cluster` disabled: `test_reset_refuses_a_database_other_than_tracechain_test` fails (the inner test passes, the reset ran).
+- Review fix M3, `synchronous_commit` forced to `on` again: `test_synchronous_commit_is_raised_to_on_and_remote_apply_is_kept[remote_apply]` fails (`on` recorded); read-back accepting `on` only: the same case fails at step `configure`.
+
+## Review
+
+- code-reviewer: BLOQUANT, for B1 only (Commit column of this file not filled). Fixed: commits filled above. Minor left as is: `test_append.py` is marked `db` as a whole, so its few DB-free tests do not run on macOS (`review.md` R41).
+- security-reviewer: SÛR POUR PR. I1 (INSERT writing no row reported as success), I2 (rules, extra triggers, row level security, inheritance and extra ACL entries kept by a replay; last row read without `ONLY`), I3 (group roles members of other roles, or with `CREATEROLE`, `CREATEDB`, `REPLICATION`), M1 (reset of the cluster on any database) and M3 (`synchronous_commit = remote_apply` lowered to `on`) fixed, with tests and mutation checks above. M2 and M4 recorded in the s05 notes of `plan.md`.
