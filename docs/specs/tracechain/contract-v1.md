@@ -93,10 +93,10 @@ The closed list of the long-term design, taken as is so the format does not have
 
 - One table `tracechain_entries`: one column per field, `seq` as primary key, unique constraint on `entry_hash`.
 - Three roles:
-  - `tracechain_owner` creates the schema;
+  - `tracechain_owner` owns the schema; the script is run by a superuser and creates the three roles without login (D103);
   - `tracechain_writer` has INSERT and SELECT only;
   - `tracechain_reader` has SELECT only and is used by `verify`.
-- Triggers refuse UPDATE, DELETE and TRUNCATE for every role other than a superuser.
+- Triggers refuse UPDATE, DELETE and TRUNCATE for every role, superuser included; a superuser can only bypass them by disabling or dropping them (D102).
 - The schema is created by a versioned SQL script that can be replayed without error.
 
 ### B7. `tracechain verify`

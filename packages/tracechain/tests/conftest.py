@@ -8,16 +8,43 @@ because pytest prints the arguments of any failing test or fixture.
 """
 
 import os
+import secrets
 from collections.abc import Callable, Generator
+from dataclasses import dataclass
 from typing import NoReturn, final
 
 import psycopg
 import pytest
+from jalonia.tracechain import (
+    GENESIS_PREV_HASH,
+    HASHED_FIELDS,
+    CanonicalFormError,
+    Journal,
+    compute_entry_hash,
+    schema_sql,
+)
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 
 DSN_VARIABLE = "TRACECHAIN_TEST_DSN"
-DB_FIXTURES = frozenset({"pg_dsn", "pg_conn"})
+DB_FIXTURES = frozenset(
+    {
+        "pg_dsn",
+        "pg_conn",
+        "pg_admin",
+        "apply_schema",
+        "pg_tracechain",
+        "pg_writer",
+        "pg_reader",
+        "chain_check",
+        "chain_check_on",
+        "writer_journal",
+    }
+)
 CONNECT_TIMEOUT_SECONDS = 5
 REDACTED = f"<{DSN_VARIABLE} redacted>"
+
+PgConnection = psycopg.Connection[tuple[object, ...]]
 
 
 @final
@@ -102,20 +129,265 @@ def pg_dsn(request: pytest.FixtureRequest) -> RedactedDsn:
 @pytest.fixture
 def pg_conn(
     pg_dsn: RedactedDsn,
-) -> Generator[psycopg.Connection[tuple[object, ...]]]:
+) -> Generator[PgConnection]:
     """An open connection to the test database, closed after the test."""
+    conn = connect(pg_dsn, f"the test database named by {DSN_VARIABLE}")
     try:
-        conn = psycopg.connect(pg_dsn.reveal(), connect_timeout=CONNECT_TIMEOUT_SECONDS)
+        yield conn
+    finally:
+        conn.close()
+
+
+def connect(dsn: RedactedDsn, what: str, *, autocommit: bool = False) -> PgConnection:
+    """Connect with ``dsn``; a failure names ``what`` and the error type only."""
+    try:
+        return psycopg.connect(
+            dsn.reveal(), connect_timeout=CONNECT_TIMEOUT_SECONDS, autocommit=autocommit
+        )
     except Exception as error:
         # Any exception, not only psycopg.Error: a DSN holding a byte that is not UTF-8
         # raises UnicodeEncodeError. from None: the message may repeat parts of the
         # DSN, so only the exception type name is kept.
         raise pytest.fail.Exception(
-            f"cannot connect to the test database named by {DSN_VARIABLE}"
-            f" ({type(error).__name__})",
-            pytrace=False,
+            f"cannot connect to {what} ({type(error).__name__})", pytrace=False
         ) from None
+
+
+# Storage fixtures (s03). Roles are cluster-wide: every test starts from, and leaves, a
+# cluster with no schema tracechain and no role whose name starts with tracechain_.
+# A test that needs an extra role names it with that prefix, so it is dropped too.
+ROLE_PREFIX = "tracechain_"
+# The reset drops the schema tracechain and every tracechain_* role of the cluster: it
+# runs only on a database of this name, the one of deploy/docker-compose.yml and CI.
+TEST_DATABASE = "tracechain_test"
+WRITER_LOGIN = "tracechain_test_writer_login"
+READER_LOGIN = "tracechain_test_reader_login"
+
+
+def _apply_schema(conn: PgConnection) -> None:
+    """Run ``schema_sql()`` on an autocommit connection, as ``psql`` would run the file.
+
+    The script holds its own BEGIN and COMMIT. On an error the transaction it opened is
+    rolled back, so the connection stays usable, and the error is raised again.
+    """
+    if not conn.autocommit:
+        raise ValueError("apply_schema needs an autocommit connection")
+    try:
+        # bytes: the text is not a literal string for the type checker; no parameter is
+        # passed, so psycopg sends the whole script as one simple query.
+        conn.execute(schema_sql().encode("utf-8"))
+    except psycopg.Error:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def reset_cluster(conn: PgConnection) -> None:
+    """Drop the schema tracechain and every role whose name starts with tracechain_.
+
+    Deny by default: on any database other than ``TEST_DATABASE`` the test fails and
+    nothing is dropped, so a DSN naming a real database is never wiped.
+    """
+    database = conn.execute("SELECT pg_catalog.current_database()").fetchone()
+    if database != (TEST_DATABASE,):
+        pytest.fail(
+            f"{DSN_VARIABLE} must name the database {TEST_DATABASE}: the db tests drop"
+            " the schema tracechain and every tracechain_* role of the cluster",
+            pytrace=False,
+        )
+    conn.execute("DROP SCHEMA IF EXISTS tracechain CASCADE")
+    rows = conn.execute(
+        "SELECT rolname FROM pg_catalog.pg_roles"
+        " WHERE starts_with(rolname, %s) ORDER BY rolname",
+        (ROLE_PREFIX,),
+    ).fetchall()
+    for (name,) in rows:
+        role = sql.Identifier(str(name))
+        conn.execute(sql.SQL("DROP OWNED BY {}").format(role))
+        conn.execute(sql.SQL("DROP ROLE {}").format(role))
+
+
+def create_login(conn: PgConnection, name: str, member_of: str) -> str:
+    """Create a login role member of ``member_of``; return its random password.
+
+    Only the SCRAM verifier, computed by libpq, is sent to the server: the password is
+    never in a statement, so never in the server log or pg_stat_activity.
+    """
+    password = secrets.token_urlsafe(32)
+    verifier = conn.pgconn.encrypt_password(
+        password.encode("utf-8"), name.encode("utf-8"), b"scram-sha-256"
+    )
+    conn.execute(
+        sql.SQL("CREATE ROLE {} LOGIN PASSWORD {} IN ROLE {}").format(
+            sql.Identifier(name),
+            sql.Literal(verifier.decode("ascii")),
+            sql.Identifier(member_of),
+        )
+    )
+    return password
+
+
+def login_dsn(base: RedactedDsn, user: str, password: str) -> RedactedDsn:
+    """The test DSN with another user and password, wrapped in ``RedactedDsn``."""
+    try:
+        return RedactedDsn(make_conninfo(base.reveal(), user=user, password=password))
+    except Exception as error:
+        raise pytest.fail.Exception(
+            f"cannot build the DSN of {user} ({type(error).__name__})", pytrace=False
+        ) from None
+
+
+@pytest.fixture
+def pg_admin(pg_dsn: RedactedDsn) -> Generator[PgConnection]:
+    """Autocommit superuser connection to a clean cluster, reset again after the test.
+
+    The reset after the test uses a new connection, so it also works when the test
+    restarted the server (TC-29) or left this session unusable.
+
+    Clean: no schema tracechain, no tracechain_* role. The schema is not applied: tests
+    of the script's refusals prepare the state first. The DSN of TRACECHAIN_TEST_DSN
+    must be a superuser (the script needs one, D103) on the database tracechain_test
+    (``reset_cluster``); otherwise the test fails before anything is dropped.
+    """
+    conn = connect(
+        pg_dsn, f"the test database named by {DSN_VARIABLE}", autocommit=True
+    )
+    try:
+        is_superuser = conn.execute("SELECT current_setting('is_superuser')").fetchone()
+        if is_superuser != ("on",):
+            pytest.fail(f"{DSN_VARIABLE} must name a superuser", pytrace=False)
+        reset_cluster(conn)
+        yield conn
+    finally:
+        # Ends the session of the test: its transaction, locks and settings go with it.
+        conn.close()
+    cleanup = connect(
+        pg_dsn, f"the test database named by {DSN_VARIABLE}", autocommit=True
+    )
+    try:
+        reset_cluster(cleanup)
+    finally:
+        cleanup.close()
+
+
+@pytest.fixture
+def apply_schema() -> Callable[[PgConnection], None]:
+    """Run ``schema_sql()`` on an autocommit connection (see ``_apply_schema``)."""
+    return _apply_schema
+
+
+@dataclass(frozen=True)
+class TracechainDsns:
+    """DSNs of the login roles of a database where ``schema_sql()`` was applied.
+
+    ``superuser`` is the test DSN; ``writer`` and ``reader`` are login roles members of
+    ``tracechain_writer`` and ``tracechain_reader``, with random passwords. A child
+    process gets the raw string through ``reveal()`` in the parent (``RedactedDsn``
+    cannot be pickled, on purpose).
+    """
+
+    superuser: RedactedDsn
+    writer: RedactedDsn
+    reader: RedactedDsn
+    writer_login: str
+    reader_login: str
+
+
+@pytest.fixture
+def pg_tracechain(pg_dsn: RedactedDsn, pg_admin: PgConnection) -> TracechainDsns:
+    """Schema applied to a clean cluster, with one writer and one reader login role."""
+    _apply_schema(pg_admin)
+    writer_password = create_login(pg_admin, WRITER_LOGIN, "tracechain_writer")
+    reader_password = create_login(pg_admin, READER_LOGIN, "tracechain_reader")
+    return TracechainDsns(
+        superuser=pg_dsn,
+        writer=login_dsn(pg_dsn, WRITER_LOGIN, writer_password),
+        reader=login_dsn(pg_dsn, READER_LOGIN, reader_password),
+        writer_login=WRITER_LOGIN,
+        reader_login=READER_LOGIN,
+    )
+
+
+@pytest.fixture
+def pg_writer(pg_tracechain: TracechainDsns) -> Generator[PgConnection]:
+    """Autocommit connection as the writer login role, closed after the test."""
+    conn = connect(
+        pg_tracechain.writer, "the database as the test writer", autocommit=True
+    )
     try:
         yield conn
     finally:
         conn.close()
+
+
+@pytest.fixture
+def pg_reader(pg_tracechain: TracechainDsns) -> Generator[PgConnection]:
+    """Autocommit connection as the reader login role, closed after the test."""
+    conn = connect(
+        pg_tracechain.reader, "the database as the test reader", autocommit=True
+    )
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+@pytest.fixture
+def writer_journal(pg_tracechain: TracechainDsns) -> Journal:
+    """A ``Journal`` on the DSN of the writer login role."""
+    return Journal(pg_tracechain.writer.reveal())
+
+
+_CHAIN_COLUMNS = (*HASHED_FIELDS, "entry_hash")
+_CHAIN_QUERY = (
+    "SELECT format_version, seq, ts, trace_id, span_id, parent_span_id, actor, action,"
+    " status, error_code, duration_ms, attrs, prev_hash, entry_hash"
+    " FROM ONLY tracechain.tracechain_entries ORDER BY seq"
+)
+
+
+def _chain_failure(seq: object, reason: str) -> NoReturn:
+    pytest.fail(f"chain check failed at seq {seq}: {reason}", pytrace=False)
+
+
+def check_chain(conn: PgConnection) -> int:
+    """Check the whole log as read by ``conn``; return the number of entries.
+
+    ``seq`` must run 1 to n with no gap, the first ``prev_hash`` must be the genesis
+    value and each later one the ``entry_hash`` of the entry before, and each
+    ``entry_hash`` must equal the hash recomputed with ``compute_entry_hash``. Any
+    other state fails the test. Test helper for s03; ``verify`` (s04) replaces it.
+    """
+    rows = conn.execute(_CHAIN_QUERY).fetchall()
+    previous_hash = GENESIS_PREV_HASH
+    for position, row in enumerate(rows, start=1):
+        record = dict(zip(_CHAIN_COLUMNS, row, strict=True))
+        seq = record["seq"]
+        if type(seq) is not int or seq != position:
+            _chain_failure(seq, f"expected seq {position}")
+        if record["prev_hash"] != previous_hash:
+            _chain_failure(seq, "prev_hash is not the previous entry_hash")
+        fields = {name: record[name] for name in HASHED_FIELDS}
+        try:
+            recomputed = compute_entry_hash(fields)
+        except CanonicalFormError as error:
+            reason = f"fields cannot be hashed (rule {error.rule})"
+        else:
+            reason = ""
+        if reason:
+            _chain_failure(seq, reason)
+        if record["entry_hash"] != recomputed:
+            _chain_failure(seq, "entry_hash differs from the recomputed hash")
+        previous_hash = str(record["entry_hash"])
+    return len(rows)
+
+
+@pytest.fixture
+def chain_check(pg_admin: PgConnection) -> Callable[[], int]:
+    """``check_chain`` over the superuser connection of ``pg_admin``."""
+    return lambda: check_chain(pg_admin)
+
+
+@pytest.fixture
+def chain_check_on() -> Callable[[PgConnection], int]:
+    """``check_chain`` over a connection of the test, for after a server restart."""
+    return check_chain

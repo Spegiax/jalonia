@@ -2,13 +2,19 @@
 
 Not marked db: it needs no database and runs on Linux and macOS. Each case runs the real
 conftest.py (copied, never rewritten) in a pytest subprocess whose environment has no
-TRACECHAIN_TEST_DSN, unless the case sets a fictional one.
+TRACECHAIN_TEST_DSN, unless the case sets a fictional one. Exception: the last test,
+marked db, gives the inner run a real DSN naming another database, to prove that the
+reset refuses it before dropping anything.
 """
 
 import shutil
 from pathlib import Path
+from typing import Protocol
 
+import psycopg
 import pytest
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 # Narrowest place to enable the built-in pytester plugin: this module only.
 pytest_plugins = ["pytester"]
@@ -422,3 +428,81 @@ def test_redacted_dsn_hides_the_value_everywhere_but_reveal(
 
     result.assert_outcomes(passed=1, failed=0, errors=0, skipped=0)
     assert result.ret == pytest.ExitCode.OK
+
+
+# Security review M1: the reset runs only on the database tracechain_test.
+
+
+class Dsn(Protocol):
+    def reveal(self) -> str: ...
+
+
+OTHER_DATABASE = "tracechain_guard_other"
+MARKER_ROLE = "tracechain_test_guard_marker"
+ADMIN_TEST = """
+import pytest
+
+@pytest.mark.db
+def test_needs_admin(pg_admin):
+    pass
+"""
+
+
+def connect_other(dsn: str) -> psycopg.Connection[tuple[object, ...]]:
+    """Connect to the other database; a failure names the error type only."""
+    try:
+        return psycopg.connect(dsn, connect_timeout=5, autocommit=True)
+    except Exception as error:
+        message = f"cannot connect to {OTHER_DATABASE} ({type(error).__name__})"
+    pytest.fail(message, pytrace=False)
+
+
+@pytest.mark.db
+def test_reset_refuses_a_database_other_than_tracechain_test(
+    pg_admin: psycopg.Connection[tuple[object, ...]],
+    pg_dsn: Dsn,
+    inner: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other_dsn = make_conninfo(pg_dsn.reveal(), dbname=OTHER_DATABASE)
+    database = sql.Identifier(OTHER_DATABASE)
+    pg_admin.execute(
+        sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(database)
+    )
+    pg_admin.execute(sql.SQL("CREATE DATABASE {}").format(database))
+    try:
+        # What a reset would drop: a tracechain_* role of the cluster and the schema
+        # tracechain of the other database.
+        pg_admin.execute(
+            sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(MARKER_ROLE))
+        )
+        with connect_other(other_dsn) as other:
+            other.execute("CREATE SCHEMA tracechain")
+        monkeypatch.setenv(DSN_VARIABLE, other_dsn)
+        inner.makepyfile(test_inner=ADMIN_TEST)
+
+        result = inner.runpytest_subprocess("-m", "db")
+
+        assert_one_setup_error(result)
+        result.stdout.fnmatch_lines(
+            [f"*{DSN_VARIABLE} must name the database tracechain_test*"]
+        )
+        password = conninfo_to_dict(other_dsn).get("password")
+        output = output_of(result)
+        assert not password or str(password) not in output
+        assert other_dsn not in output
+        roles = pg_admin.execute(
+            "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = %s",
+            (MARKER_ROLE,),
+        ).fetchone()
+        assert roles == (1,)
+        with connect_other(other_dsn) as other:
+            schemas = other.execute(
+                "SELECT count(*) FROM pg_catalog.pg_namespace"
+                " WHERE nspname = 'tracechain'"
+            ).fetchone()
+        assert schemas == (1,)
+    finally:
+        pg_admin.execute(
+            sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(database)
+        )
