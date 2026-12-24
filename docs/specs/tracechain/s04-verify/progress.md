@@ -9,7 +9,7 @@ Task start (UTC): 2026-12-24T21:19:03Z.
 | ST2 - Protection check | Critical | Done | - |
 | ST3 - Command, output, exit codes | Critical | Done | - |
 | ST4 - Tampering tests | Critical | Done | - |
-| ST5 - s03 scenarios with verify, TC-32 | Critical | Not started | - |
+| ST5 - s03 scenarios with verify, TC-32 | Critical | In progress: tests written and green, the two TC-32 mutations not run yet | - |
 
 ## Mutation checks
 
@@ -30,3 +30,8 @@ One line per mutation: subtask, mutation made by hand, test that failed.
 - ST4: `tamper` without the `ENABLE ALWAYS` restore: the 28 tampering tests of `test_verify_chain.py` (TC-13 to TC-16, TC-20, both cases of `test_tc24_first_and_last_entry_modified`, the 17 cases of `test_tc24_each_column_modified`, the 4 cases of `test_tc25_swap_delete_first_duplicate_last`) failed on the fixture check "the protection triggers were not restored". With that check also removed, the same 28 failed with `ANOMALY type=PROTECTION_MISSING ... mode D` on stdout instead of the expected line. `test_tc24_cases_cover_every_column` tampers nothing and stayed green.
 - ST4: check order swapped in `check_rows` (`HASH_MISMATCH` before `BROKEN_LINK`): `test_tc16_inserted_entry_is_broken_link`, `test_tc24_each_column_modified[prev_hash]` and `test_tc25_swap_delete_first_duplicate_last[swap-40-60]` failed. TC-14 stays green, as expected: entry 51 is unchanged, so its own hash still matches and only its link is broken, whatever the order. In TC-16 and the swap, the row at the reported seq has a seq other than the one it was hashed with, so both checks fail and the order decides.
 - ST4: `seq` check removed: `test_tc15_deleted_entry_is_seq_gap`, `test_tc24_each_column_modified[seq]`, `test_tc25_swap_delete_first_duplicate_last[delete-first]` and `[exact-copy-last-no-keys]` failed.
+- ST5: `fetchall` and client-side cursor mutations not run: running the tests against the mutated `_verify.py` was blocked by the permission system of the session, so they wait for Victor's approval. `_verify.py` is unchanged.
+
+## TC-32 measures
+
+One local run on macOS (Docker PostgreSQL), 2026-12-24: command over 100,000 entries in 3.69 s (0.64 s at 10,000); traced peak of `verify()` 1,923,208 B at 10,000 and 1,927,438 B at 100,000; peak RSS of the command 41,844,736 B at 10,000 and 43,020,288 B at 100,000. The CI (Linux) duration goes in the PR.

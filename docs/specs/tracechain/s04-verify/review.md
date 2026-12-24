@@ -30,3 +30,13 @@ One line per point: what was chosen, why, how to undo.
 | R24 | `tamper` returns the row count and fails the test when it is 0, the transaction rolled back and the triggers left at `A` | A tamper that changes nothing must never let a test pass | Return without checking |
 | R25 | TC-24 also covers `duration_ms` in both directions (null to value and the reverse); the per-column cases check the line prefix and its uniqueness, the other tampering tests the full line | `duration_ms` is the third nullable column; the expected values of the column cases are not all simple to compute | Remove the cases; compute every full line |
 | R26 | The "no field value in stdout" check covers text fields and `attrs`, not integers | `seq` is printed by design and a short digit run can occur inside a printed hash | Check integers too, with a hash-aware match |
+| R27 | TC-32 extends the 10,000-entry chain to 100,000 by `COPY` instead of resetting the table; `chain_check` used as oracle at both sizes; a warm-up call of `verify()` before the 10,000 measure | No trigger bypass needed; the warm-up keeps one-time imports out of the first peak | Reset the table between sizes |
+
+## To review with Victor
+
+Points decided by the orchestration while Victor was away (2026-12-24, from 23:27 Paris time), to be reviewed together.
+
+| # | Point | What was done | What to decide |
+| --- | --- | --- | --- |
+| V1 | The two TC-32 mutation checks of the plan (rows read by `fetchall`; client-side cursor) were not run: the permission mode of the session refused to run a test against a deliberately broken `_verify.py` | TC-32 is written and green (peaks: tracemalloc 1.92 MB at 10,000 and 1.93 MB at 100,000; RSS 41.8 MB and 43.0 MB). That TC-32 fails on a non-streamed read is not proved by a run | Run the two mutations by hand (steps in `progress.md`), or allow that action |
+| V2 | Order of the checks: protections before the session role check (R17), so a privilege given to `tracechain_reader` or `PUBLIC` is exit 1, not 2 | Applied, tests updated | Confirm, or go back to the role check first |

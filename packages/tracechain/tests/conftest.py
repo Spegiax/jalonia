@@ -511,3 +511,26 @@ def tamper(pg_admin: PgConnection) -> Tamper:
         return changed
 
     return run
+
+
+VERIFY_DURATION_PROPERTY = "verify_100000_duration_s"
+
+
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    """Print the duration of ``verify`` over 100,000 entries recorded by TC-32.
+
+    Read from the ``user_properties`` of the call reports, passed or failed. Only the
+    test id and the number are printed.
+    """
+    lines = [
+        f"{report.nodeid}: {value} s"
+        for outcome in ("passed", "failed")
+        for report in terminalreporter.stats.get(outcome, [])
+        if getattr(report, "when", None) == "call"
+        for name, value in getattr(report, "user_properties", [])
+        if name == VERIFY_DURATION_PROPERTY
+    ]
+    if lines:
+        terminalreporter.section("TC-32 verify duration at 100,000 entries")
+        for line in lines:
+            terminalreporter.write_line(line)
