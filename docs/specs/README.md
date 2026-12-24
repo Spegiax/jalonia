@@ -8,7 +8,7 @@ Updated by the orchestration at every PR. The code-reviewer checks that this fil
 | tracechain/s01-foundations | Done | `tracechain/s01-foundations/plan.md` | Yes | #3 |
 | tracechain/s02-format-and-hash | Done | `tracechain/s02-format-and-hash/plan.md` | Yes | #5 |
 | tracechain/s03-storage-and-append | Done | `tracechain/s03-storage-and-append/plan.md` | Yes | #7 |
-| tracechain/s04-verify | Plan in review | `tracechain/s04-verify/plan.md` | To decide at plan review | - |
+| tracechain/s04-verify | In progress | `tracechain/s04-verify/plan.md` | Yes | - |
 | tracechain/s05-example-and-docs | Spec written | - | To decide at plan review | - |
 | ci/docs-only-skip (no spec) | Done | `ci/docs-only-skip/plan.md` | No | #6 |
 
