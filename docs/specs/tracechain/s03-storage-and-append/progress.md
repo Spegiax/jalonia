@@ -7,7 +7,7 @@ Task start (UTC): 2026-12-24T14:11:54Z.
 | --- | --- | --- | --- |
 | ST1 - Schema, roles, triggers | Critical | Done | - |
 | ST2 - Journal.append | Critical | Done | - |
-| ST3 - Concurrency and kill tests | Critical | Not started | - |
+| ST3 - Concurrency and kill tests | Critical | Done | - |
 | ST4 - Restart test and CI restart command | Standard | Not started | - |
 
 ## Mutation checks
@@ -31,3 +31,6 @@ One line per mutation: subtask, mutation made by hand, test that failed.
 - ST2, `JournalError` raised inside the `except` block (with and without `from None`): the three `test_tc11_unavailable_database_raises_without_leaking_the_conninfo[*]`, `test_tc11_reader_conninfo_is_refused_and_writes_nothing`, `test_lock_timeout_raises_and_writes_nothing` and `test_commit_failure_raises_append_outcome_unknown` fail (`__context__` set).
 - ST2, `attrs=None` not mapped to `{}`: `test_attrs_none_is_stored_as_an_empty_object` and every test appending without `attrs` fail.
 - ST2, failure at `COMMIT` raised as plain `JournalError`: `test_commit_failure_raises_append_outcome_unknown` fails.
+- ST3, advisory lock statement removed: `test_tc08_parallel_appends_have_no_gap_and_no_duplicate` (children report `JournalError` at step `insert`, `UniqueViolation`: the primary key refuses the fork), `test_tc28_writer_killed_inside_an_append_writes_nothing` (the child never holds the lock in the trigger and its append commits) and `test_tc31_writers_killed_at_random_leave_no_gap_and_no_fork` (writers fail on their own with `UniqueViolation`) fail.
+- ST3, lock and read in one statement (`WITH ... MATERIALIZED` lock, then the last row read in the same statement): `test_tc08_*` and `test_tc31_*` fail (`JournalError` at step `insert`, `UniqueViolation`, stale read); `test_tc28_*` passes, by design (one writer).
+- ST3, `autocommit=True` in `psycopg.connect` (each statement commits alone, so the lock ends with its statement and the `INSERT` commits even if the client dies): every append fails at step `configure` (read-back of the local settings); with the read-back check also disabled, the three ST3 tests fail (TC-28: the child never holds the lock in the trigger and exits 0, its row committed; TC-08 and TC-31: `UniqueViolation`).
