@@ -21,3 +21,9 @@ One line per point: what was chosen, why, how to undo.
 | R15 | `compute_entry_hash` raises only `CanonicalFormError`, including for a wrong field set | s04 must tell a tampered row (anomaly, exit 1) from an execution error (exit 2) (plan review M-3) | Let other exception types through |
 | R16 | Determinism subprocesses started with `-s -P` and an environment built from scratch, flags printed and asserted | `-I` and `-E` ignore `PYTHONHASHSEED` and `PYTHONUTF8`, so the test would pass without testing (plan review E-1) | Change the flags in `test_determinism.py` |
 | R17 | Mutation checks made by hand and listed in `progress.md` | A mutation tool would be a dependency (D64); the list makes the claim verifiable | Drop the list |
+| R18 | `canonical_bytes` serialises a checked copy of the input, never the input itself | Another thread changing the input after the check cannot slip a refused value into the output | Pass the input to `json.dumps` |
+| R19 | Lone surrogates found with a regex, not by catching `UnicodeEncodeError` | A caught `UnicodeEncodeError` holds the whole string and stays in `__context__` (D73) | Go back to `encode` in a `try` |
+| R20 | Every `raise` of `CanonicalFormError` uses `from None`, also outside an `except` | Uniform rule, tested by `__suppress_context__` | Remove it outside `except` blocks |
+| R21 | Depth counted in objects: the top-level object is at depth 1, a lone scalar at 0; `MAX_DEPTH` not re-exported | Most direct reading of "deeper than 32 objects"; not in the planned public API | Change the comparison or export it |
+| R22 | `CanonicalFormError.__reduce__` keeps `rule` through pickling | Without it, unpickling puts the message in `rule` | Remove the method and its test |
+| R23 | A dict changed by another thread during the walk raises Python's `RuntimeError`, not `CanonicalFormError` | Caller bug, not an input to hash; rows read by s04 are never shared | Catch `RuntimeError` in `canonical_bytes` |
