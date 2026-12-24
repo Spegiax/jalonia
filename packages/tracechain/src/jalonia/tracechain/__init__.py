@@ -21,6 +21,11 @@ from jalonia.tracechain._entry import (
     compute_entry_hash,
     format_ts,
 )
+from jalonia.tracechain._journal import (
+    AppendOutcomeUnknownError,
+    Journal,
+    JournalError,
+)
 from jalonia.tracechain._schema import schema_sql
 
 __all__ = [
@@ -31,9 +36,12 @@ __all__ = [
     "HASHED_FIELDS",
     "MAX_SAFE_INTEGER",
     "STATUSES",
+    "AppendOutcomeUnknownError",
     "CanonicalFormError",
     "Entry",
     "EntryValidationError",
+    "Journal",
+    "JournalError",
     "build_entry",
     "canonical_bytes",
     "compute_entry_hash",

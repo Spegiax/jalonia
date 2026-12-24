@@ -15,7 +15,14 @@ from typing import NoReturn, final
 
 import psycopg
 import pytest
-from jalonia.tracechain import schema_sql
+from jalonia.tracechain import (
+    GENESIS_PREV_HASH,
+    HASHED_FIELDS,
+    CanonicalFormError,
+    Journal,
+    compute_entry_hash,
+    schema_sql,
+)
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
@@ -29,6 +36,8 @@ DB_FIXTURES = frozenset(
         "pg_tracechain",
         "pg_writer",
         "pg_reader",
+        "chain_check",
+        "writer_journal",
     }
 )
 CONNECT_TIMEOUT_SECONDS = 5
@@ -298,3 +307,59 @@ def pg_reader(pg_tracechain: TracechainDsns) -> Generator[PgConnection]:
         yield conn
     finally:
         conn.close()
+
+
+@pytest.fixture
+def writer_journal(pg_tracechain: TracechainDsns) -> Journal:
+    """A ``Journal`` on the DSN of the writer login role."""
+    return Journal(pg_tracechain.writer.reveal())
+
+
+_CHAIN_COLUMNS = (*HASHED_FIELDS, "entry_hash")
+_CHAIN_QUERY = (
+    "SELECT format_version, seq, ts, trace_id, span_id, parent_span_id, actor, action,"
+    " status, error_code, duration_ms, attrs, prev_hash, entry_hash"
+    " FROM tracechain.tracechain_entries ORDER BY seq"
+)
+
+
+def _chain_failure(seq: object, reason: str) -> NoReturn:
+    pytest.fail(f"chain check failed at seq {seq}: {reason}", pytrace=False)
+
+
+def check_chain(conn: PgConnection) -> int:
+    """Check the whole log as read by ``conn``; return the number of entries.
+
+    ``seq`` must run 1 to n with no gap, the first ``prev_hash`` must be the genesis
+    value and each later one the ``entry_hash`` of the entry before, and each
+    ``entry_hash`` must equal the hash recomputed with ``compute_entry_hash``. Any
+    other state fails the test. Test helper for s03; ``verify`` (s04) replaces it.
+    """
+    rows = conn.execute(_CHAIN_QUERY).fetchall()
+    previous_hash = GENESIS_PREV_HASH
+    for position, row in enumerate(rows, start=1):
+        record = dict(zip(_CHAIN_COLUMNS, row, strict=True))
+        seq = record["seq"]
+        if type(seq) is not int or seq != position:
+            _chain_failure(seq, f"expected seq {position}")
+        if record["prev_hash"] != previous_hash:
+            _chain_failure(seq, "prev_hash is not the previous entry_hash")
+        fields = {name: record[name] for name in HASHED_FIELDS}
+        try:
+            recomputed = compute_entry_hash(fields)
+        except CanonicalFormError as error:
+            reason = f"fields cannot be hashed (rule {error.rule})"
+        else:
+            reason = ""
+        if reason:
+            _chain_failure(seq, reason)
+        if record["entry_hash"] != recomputed:
+            _chain_failure(seq, "entry_hash differs from the recomputed hash")
+        previous_hash = str(record["entry_hash"])
+    return len(rows)
+
+
+@pytest.fixture
+def chain_check(pg_admin: PgConnection) -> Callable[[], int]:
+    """``check_chain`` over the superuser connection of ``pg_admin``."""
+    return lambda: check_chain(pg_admin)
