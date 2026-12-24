@@ -3,11 +3,14 @@
 # Never pull_request_target. Actions are pinned by commit SHA (tests/test_pins.py).
 name: ci
 
+# No CI when every changed file is documentation (D100). Any other file runs everything.
 on:
   pull_request:
     branches: [develop]
+    paths-ignore: ['docs/**', '**/*.md']
   push:
     branches: [develop]
+    paths-ignore: ['docs/**', '**/*.md']
 
 permissions:
   contents: read
