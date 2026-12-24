@@ -37,6 +37,7 @@ DB_FIXTURES = frozenset(
         "pg_writer",
         "pg_reader",
         "chain_check",
+        "chain_check_on",
         "writer_journal",
     }
 )
@@ -225,6 +226,9 @@ def login_dsn(base: RedactedDsn, user: str, password: str) -> RedactedDsn:
 def pg_admin(pg_dsn: RedactedDsn) -> Generator[PgConnection]:
     """Autocommit superuser connection to a clean cluster, reset again after the test.
 
+    The reset after the test uses a new connection, so it also works when the test
+    restarted the server (TC-29) or left this session unusable.
+
     Clean: no schema tracechain, no tracechain_* role. The schema is not applied: tests
     of the script's refusals prepare the state first. The DSN of TRACECHAIN_TEST_DSN
     must be a superuser (the script needs one, D103); otherwise the test fails.
@@ -238,13 +242,16 @@ def pg_admin(pg_dsn: RedactedDsn) -> Generator[PgConnection]:
             pytest.fail(f"{DSN_VARIABLE} must name a superuser", pytrace=False)
         reset_cluster(conn)
         yield conn
-        if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
-            conn.execute("ROLLBACK")
-        conn.execute("RESET ALL")
-        conn.execute("RESET ROLE")
-        reset_cluster(conn)
     finally:
+        # Ends the session of the test: its transaction, locks and settings go with it.
         conn.close()
+    cleanup = connect(
+        pg_dsn, f"the test database named by {DSN_VARIABLE}", autocommit=True
+    )
+    try:
+        reset_cluster(cleanup)
+    finally:
+        cleanup.close()
 
 
 @pytest.fixture
@@ -363,3 +370,9 @@ def check_chain(conn: PgConnection) -> int:
 def chain_check(pg_admin: PgConnection) -> Callable[[], int]:
     """``check_chain`` over the superuser connection of ``pg_admin``."""
     return lambda: check_chain(pg_admin)
+
+
+@pytest.fixture
+def chain_check_on() -> Callable[[PgConnection], int]:
+    """``check_chain`` over a connection of the test, for after a server restart."""
+    return check_chain

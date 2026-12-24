@@ -8,7 +8,7 @@ Task start (UTC): 2026-12-24T14:11:54Z.
 | ST1 - Schema, roles, triggers | Critical | Done | - |
 | ST2 - Journal.append | Critical | Done | - |
 | ST3 - Concurrency and kill tests | Critical | Done | - |
-| ST4 - Restart test and CI restart command | Standard | Not started | - |
+| ST4 - Restart test and CI restart command | Standard | Done | - |
 
 ## Mutation checks
 
@@ -34,3 +34,5 @@ One line per mutation: subtask, mutation made by hand, test that failed.
 - ST3, advisory lock statement removed: `test_tc08_parallel_appends_have_no_gap_and_no_duplicate` (children report `JournalError` at step `insert`, `UniqueViolation`: the primary key refuses the fork), `test_tc28_writer_killed_inside_an_append_writes_nothing` (the child never holds the lock in the trigger and its append commits) and `test_tc31_writers_killed_at_random_leave_no_gap_and_no_fork` (writers fail on their own with `UniqueViolation`) fail.
 - ST3, lock and read in one statement (`WITH ... MATERIALIZED` lock, then the last row read in the same statement): `test_tc08_*` and `test_tc31_*` fail (`JournalError` at step `insert`, `UniqueViolation`, stale read); `test_tc28_*` passes, by design (one writer).
 - ST3, `autocommit=True` in `psycopg.connect` (each statement commits alone, so the lock ends with its statement and the `INSERT` commits even if the client dies): every append fails at step `configure` (read-back of the local settings); with the read-back check also disabled, the three ST3 tests fail (TC-28: the child never holds the lock in the trigger and exits 0, its row committed; TC-08 and TC-31: `UniqueViolation`).
+- ST4, restart command replaced by a no-op (`TRACECHAIN_TEST_PG_RESTART=true`): `test_tc29_appends_continue_after_a_database_restart` fails on the unchanged `pg_postmaster_start_time()`.
+- ST4, `TRACECHAIN_TEST_PG_RESTART` unset: `test_tc29_*` ends in a setup error ("is not set"), not a skip; same with a blank value.
