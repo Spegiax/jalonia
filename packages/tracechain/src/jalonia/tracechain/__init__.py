@@ -21,6 +21,7 @@ from jalonia.tracechain._entry import (
     compute_entry_hash,
     format_ts,
 )
+from jalonia.tracechain._schema import schema_sql
 
 __all__ = [
     "ACTIONS",
@@ -37,4 +38,5 @@ __all__ = [
     "canonical_bytes",
     "compute_entry_hash",
     "format_ts",
+    "schema_sql",
 ]
