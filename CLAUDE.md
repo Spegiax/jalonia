@@ -63,6 +63,7 @@ Tests that prove an integrity or security property run against the real PostgreS
 
 - Code, identifiers, comments, README, specs and `docs/`: English.
 - `docs/fr/`: French translation of the documentation.
+- Exception (D99): `docs/technical-decisions.md` stays in French.
 - Commit messages: English, Conventional Commits, one line (D83).
 - Reports from agents to Victor: French.
 
