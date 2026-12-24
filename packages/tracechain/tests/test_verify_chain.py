@@ -212,13 +212,29 @@ def test_reader_with_a_column_privilege_is_refused(
 
 
 @pytest.mark.db
-def test_reader_with_a_privilege_through_public_is_refused(
+def test_privilege_through_public_is_a_missing_protection(
     pg_tracechain: TracechainDsns, pg_admin: PgConnection
 ) -> None:
+    # B7: the protections are checked before the session role (D107).
     pg_admin.execute(f"GRANT TRUNCATE ON {TABLE} TO PUBLIC")
-    error = verify_error(pg_tracechain.reader.reveal())
-    assert error.step == "role_check"
-    assert error.detail == "the session role is not a read-only role (has TRUNCATE)"
+    assert verify(pg_tracechain.reader.reveal()) == Anomaly(
+        "PROTECTION_MISSING",
+        None,
+        "privileges of tracechain_writer: INSERT, SELECT",
+        "INSERT, SELECT, TRUNCATE",
+    )
+
+
+@pytest.mark.db
+def test_superuser_session_reports_a_missing_protection(
+    pg_tracechain: TracechainDsns, pg_admin: PgConnection
+) -> None:
+    pg_admin.execute(f"ALTER TABLE {TABLE} DISABLE TRIGGER {TRIGGERS[1]}")
+    result = verify(pg_tracechain.superuser.reveal())
+    assert isinstance(result, Anomaly)
+    assert result.type == "PROTECTION_MISSING"
+    assert result.expected.startswith(f"trigger {TRIGGERS[1]}: ")
+    assert result.found.endswith("mode D")
 
 
 @pytest.mark.db
@@ -230,8 +246,9 @@ def test_login_member_of_no_role_is_refused(
         pg_tracechain.superuser.reveal(), user=NO_ROLE_LOGIN, password=password
     )
     error = verify_error(dsn)
-    # No USAGE on the schema tracechain: the name lookup of the role check is refused.
-    assert (error.step, error.detail) == ("role_check", "InsufficientPrivilege")
+    # No USAGE on the schema tracechain: the lookup of the trigger function by
+    # to_regprocedure in the protection check is refused (exit 2).
+    assert (error.step, error.detail) == ("protections", "InsufficientPrivilege")
     assert password not in str(error)
 
 

@@ -11,11 +11,12 @@ interface.
    ``search_path = pg_catalog, pg_temp`` and ``lock_timeout``; the four values are read
    back and checked. The chain and the catalogue queries see one snapshot, and the
    session cannot write;
-2. session role check (D107): neither the session user nor the current user is a
+2. protection check (D88, D108), ``_check_protections``, first as B7 says: a missing
+   protection is reported whatever the session role;
+3. session role check (D107): neither the session user nor the current user is a
    superuser, and on ``tracechain.tracechain_entries`` the current user has ``SELECT``
    and none of the other table privileges, column-level grants and grants received
    through role membership or ``PUBLIC`` included;
-3. protection check (D88, D108), ``_check_protections``;
 4. chain check: every entry read in ``seq`` order through a server-side cursor, in
    batches of ``FETCH_SIZE`` rows, and checked by ``check_rows``. Only the previous
    ``seq``, the previous ``entry_hash`` and the count are kept, so memory does not grow
@@ -48,6 +49,7 @@ from jalonia.tracechain._entry import (
     HASHED_FIELDS,
     compute_entry_hash,
 )
+from jalonia.tracechain._schema import schema_sql
 
 __all__ = [
     "CHAIN_COLUMNS",
@@ -60,6 +62,7 @@ __all__ = [
     "VerifyError",
     "VerifyResult",
     "check_rows",
+    "expected_function_body",
     "verify",
 ]
 
@@ -141,6 +144,111 @@ _FORBIDDEN_PRIVILEGES = (
 _MAINTAIN_FROM_VERSION = 170000
 _PRIVILEGE_MAINTAIN = (
     "SELECT pg_catalog.has_table_privilege('tracechain.tracechain_entries', 'MAINTAIN')"
+)
+
+# Protection check (D88, D108). Every query is pg_catalog-qualified and takes its
+# values as parameters; nothing is created, the session is read-only.
+_TABLE = "tracechain.tracechain_entries"
+_TABLE_PROTECTION = f"table {_TABLE}"
+_OWNER = "tracechain_owner"
+_ROLES = ("tracechain_owner", "tracechain_writer", "tracechain_reader")
+_REFUSE_FUNCTION = "tracechain.tracechain_refuse_change()"
+_FUNCTION_CONFIG = ("search_path=pg_catalog, pg_temp",)
+# tgtype: TRIGGER_TYPE_BEFORE (2) + UPDATE (16), DELETE (8) or TRUNCATE (32); row
+# level (1) not set, so FOR EACH STATEMENT.
+_TRIGGERS = (
+    ("tracechain_entries_no_update", 18),
+    ("tracechain_entries_no_delete", 10),
+    ("tracechain_entries_no_truncate", 34),
+)
+_TABLE_PRIVILEGES = (
+    "DELETE",
+    "INSERT",
+    "MAINTAIN",
+    "REFERENCES",
+    "SELECT",
+    "TRIGGER",
+    "TRUNCATE",
+    "UPDATE",
+)
+# The four privileges that can be granted on columns.
+_COLUMN_PRIVILEGES = frozenset({"INSERT", "REFERENCES", "SELECT", "UPDATE"})
+_ROLE_PRIVILEGES = (
+    ("tracechain_writer", ("INSERT", "SELECT")),
+    ("tracechain_reader", ("SELECT",)),
+)
+# The function body between the dollar quotes, as PostgreSQL stores it in prosrc.
+_FUNCTION_BODY = re.compile(
+    r"CREATE OR REPLACE FUNCTION tracechain\.tracechain_refuse_change\(\)"
+    r"[^$]*?AS \$function\$(.*?)\$function\$;",
+    re.DOTALL,
+)
+_TABLE_QUERY = (
+    "SELECT c.oid, c.relkind::pg_catalog.text, c.relpersistence::pg_catalog.text"
+    " FROM pg_catalog.pg_class AS c"
+    " JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace"
+    " WHERE n.nspname = 'tracechain' AND c.relname = 'tracechain_entries'"
+)
+_ROLE_EXISTS = (
+    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles AS r"
+    " WHERE r.rolname = %s::pg_catalog.name)"
+)
+# to_regprocedure gives NULL for a missing function, where ::regprocedure raises.
+_FUNCTION_OID = (
+    "SELECT pg_catalog.to_regprocedure("
+    "'tracechain.tracechain_refuse_change()')::pg_catalog.oid"
+)
+_TRIGGER_QUERY = (
+    "SELECT t.tgtype::pg_catalog.int4,"
+    " pg_catalog.cardinality(t.tgattr::pg_catalog.int2[]),"
+    " t.tgqual IS NULL, t.tgisinternal, t.tgnargs::pg_catalog.int4,"
+    " t.tgfoid::pg_catalog.int8,"
+    " t.tgfoid::pg_catalog.regprocedure::pg_catalog.text,"
+    " t.tgenabled::pg_catalog.text"
+    " FROM pg_catalog.pg_trigger AS t"
+    " WHERE t.tgrelid = %s::pg_catalog.oid AND t.tgname = %s::pg_catalog.name"
+)
+_SERVER_VERSION = "SELECT pg_catalog.current_setting('server_version_num')"
+# has_table_privilege: granted on the table; has_any_column_privilege: on the table or
+# on at least one column. Both count memberships with INHERIT and PUBLIC.
+_PRIVILEGE_TABLE = (
+    "SELECT pg_catalog.has_table_privilege(%s::pg_catalog.name, %s::pg_catalog.oid,"
+    " %s::pg_catalog.text), false"
+)
+_PRIVILEGE_COLUMNS = (
+    "SELECT pg_catalog.has_table_privilege(%s::pg_catalog.name, %s::pg_catalog.oid,"
+    " %s::pg_catalog.text),"
+    " pg_catalog.has_any_column_privilege(%s::pg_catalog.name, %s::pg_catalog.oid,"
+    " %s::pg_catalog.text)"
+)
+_FUNCTION_QUERY = (
+    "SELECT o.rolname::pg_catalog.text, l.lanname::pg_catalog.text, p.prosecdef,"
+    " p.proconfig::pg_catalog.text[], p.prosrc"
+    " FROM pg_catalog.pg_proc AS p"
+    " JOIN pg_catalog.pg_roles AS o ON o.oid = p.proowner"
+    " JOIN pg_catalog.pg_language AS l ON l.oid = p.prolang"
+    " WHERE p.oid = %s::pg_catalog.oid"
+)
+_RLS_QUERY = (
+    "SELECT c.relrowsecurity, c.relforcerowsecurity FROM pg_catalog.pg_class AS c"
+    " WHERE c.oid = %s::pg_catalog.oid"
+)
+_MEMBERSHIPS_QUERY = (
+    "SELECT g.rolname::pg_catalog.text FROM pg_catalog.pg_auth_members AS a"
+    " JOIN pg_catalog.pg_roles AS m ON m.oid = a.member"
+    " JOIN pg_catalog.pg_roles AS g ON g.oid = a.roleid"
+    " WHERE m.rolname = %s::pg_catalog.name ORDER BY 1"
+)
+_RULES_QUERY = (
+    "SELECT w.rulename::pg_catalog.text FROM pg_catalog.pg_rewrite AS w"
+    " WHERE w.ev_class = %s::pg_catalog.oid ORDER BY 1"
+)
+_OTHER_TRIGGERS_QUERY = (
+    "SELECT t.tgname::pg_catalog.text FROM pg_catalog.pg_trigger AS t"
+    " WHERE t.tgrelid = %s::pg_catalog.oid AND NOT t.tgisinternal"
+    " AND t.tgname NOT IN ('tracechain_entries_no_update',"
+    " 'tracechain_entries_no_delete', 'tracechain_entries_no_truncate')"
+    " ORDER BY 1"
 )
 
 _CHAIN_QUERY = (
@@ -335,14 +443,284 @@ def _check_session_role(conn: _Connection) -> str | None:
     return None
 
 
+def _printable(name: object) -> str:
+    """A catalogue name escaped to printable ASCII, as ``unicode_escape`` does."""
+    if type(name) is not str:
+        return f"not a name (type {type(name).__name__})"
+    return name.encode("unicode_escape").decode("ascii")
+
+
+def _names(values: Sequence[object]) -> str:
+    """Catalogue names, escaped, joined; ``none`` when there are none."""
+    if not values:
+        return "none"
+    return ", ".join(_printable(value) for value in values)
+
+
+def _missing(protection: str, expected: str, found: str) -> Anomaly:
+    """A ``PROTECTION_MISSING`` anomaly; ``expected`` starts with the protection."""
+    return Anomaly("PROTECTION_MISSING", None, f"{protection}: {expected}", found)
+
+
+def _unreadable(what: str) -> VerifyError:
+    return VerifyError("protections", f"{what} not readable")
+
+
+def _fetch_one(
+    cur: _Cursor, query: str, params: Sequence[object], size: int, what: str
+) -> tuple[object, ...] | None:
+    """The only row of ``query`` (``None`` when there is none), of ``size`` columns."""
+    cur.execute(query, params)
+    rows = cur.fetchall()
+    if len(rows) > 1 or any(len(row) != size for row in rows):
+        raise _unreadable(what)
+    return rows[0] if rows else None
+
+
+def _fetch_names(
+    cur: _Cursor, query: str, params: Sequence[object], what: str
+) -> list[str]:
+    """The single text column of every row of ``query``."""
+    cur.execute(query, params)
+    names: list[str] = []
+    for row in cur.fetchall():
+        if len(row) != 1 or type(row[0]) is not str:
+            raise _unreadable(what)
+        names.append(row[0])
+    return names
+
+
+def _bool(value: object, what: str) -> bool:
+    if type(value) is not bool:
+        raise _unreadable(what)
+    return value
+
+
+def expected_function_body() -> str:
+    """The body of ``tracechain.tracechain_refuse_change()`` in ``schema_sql()``.
+
+    Read at run time from the script shipped with the package, so the expected body
+    and the installed one cannot drift. Raises ``VerifyError`` (step ``protections``)
+    when the script does not hold exactly one non-empty body for the function.
+    """
+    bodies = _FUNCTION_BODY.findall(schema_sql())
+    if len(bodies) != 1 or type(bodies[0]) is not str or not bodies[0].strip():
+        raise VerifyError("protections", "function body not found in schema_sql()")
+    return bodies[0]
+
+
+def _check_table(cur: _Cursor) -> int | Anomaly:
+    row = _fetch_one(cur, _TABLE_QUERY, (), 3, "table")
+    if row is None:
+        return _missing(_TABLE_PROTECTION, "permanent ordinary table", "missing")
+    table_oid, relkind, relpersistence = row
+    if type(table_oid) is not int:
+        raise _unreadable("table")
+    if relkind != "r" or relpersistence != "p":
+        return _missing(
+            _TABLE_PROTECTION,
+            "permanent ordinary table",
+            f"relkind {_printable(relkind)},"
+            f" relpersistence {_printable(relpersistence)}",
+        )
+    return table_oid
+
+
+def _trigger_state(row: tuple[object, ...], function_oid: int) -> tuple[int, str]:
+    """(tgtype, the rest of the definition) of a ``_TRIGGER_QUERY`` row, as text."""
+    tgtype, columns, no_when, internal, nargs, foid, fname, mode = row
+    if (
+        type(tgtype) is not int
+        or type(columns) is not int
+        or type(nargs) is not int
+        or type(foid) is not int
+    ):
+        raise _unreadable("trigger")
+    function = (
+        _REFUSE_FUNCTION if foid == function_oid else f"other {_printable(fname)}"
+    )
+    rest = (
+        f"columns {columns}, WHEN {'no' if _bool(no_when, 'trigger') else 'yes'},"
+        f" internal {'yes' if _bool(internal, 'trigger') else 'no'},"
+        f" arguments {nargs}, function {function}, mode {_printable(mode)}"
+    )
+    return tgtype, rest
+
+
+def _check_triggers(cur: _Cursor, table_oid: int, function_oid: int) -> Anomaly | None:
+    expected_rest = (
+        f"columns 0, WHEN no, internal no, arguments 0, function {_REFUSE_FUNCTION},"
+        " mode A"
+    )
+    for name, tgtype in _TRIGGERS:
+        protection = f"trigger {name}"
+        expected = f"tgtype {tgtype}, {expected_rest}"
+        row = _fetch_one(cur, _TRIGGER_QUERY, (table_oid, name), 8, "trigger")
+        if row is None:
+            return _missing(protection, expected, "missing")
+        found_type, found_rest = _trigger_state(row, function_oid)
+        if found_type != tgtype or found_rest != expected_rest:
+            return _missing(protection, expected, f"tgtype {found_type}, {found_rest}")
+    return None
+
+
+def _check_privileges(
+    cur: _Cursor, table_oid: int, with_maintain: bool
+) -> Anomaly | None:
+    for role, required in _ROLE_PRIVILEGES:
+        held: list[str] = []
+        missing_required = False
+        for privilege in _TABLE_PRIVILEGES:
+            if privilege == "MAINTAIN" and not with_maintain:
+                continue
+            params = (role, table_oid, privilege)
+            if privilege in _COLUMN_PRIVILEGES:
+                row = _fetch_one(
+                    cur, _PRIVILEGE_COLUMNS, params + params, 2, "privileges"
+                )
+            else:
+                row = _fetch_one(cur, _PRIVILEGE_TABLE, params, 2, "privileges")
+            if row is None:
+                raise _unreadable("privileges")
+            on_table = _bool(row[0], "privileges")
+            on_any_column = _bool(row[1], "privileges")
+            if privilege in required:
+                if not on_table:
+                    missing_required = True
+                if on_table:
+                    held.append(privilege)
+                elif on_any_column:
+                    held.append(f"{privilege} (columns only)")
+            elif on_table or on_any_column:
+                held.append(privilege)
+        if missing_required or held != sorted(required):
+            return _missing(
+                f"privileges of {role}", ", ".join(sorted(required)), _names(held)
+            )
+    return None
+
+
+def _check_function(cur: _Cursor, function_oid: int, body: str) -> Anomaly | None:
+    row = _fetch_one(cur, _FUNCTION_QUERY, (function_oid,), 5, "function")
+    if row is None:
+        raise _unreadable("function")
+    owner, language, security_definer, config, source = row
+    if type(source) is not str:
+        raise _unreadable("function")
+    if config is None:
+        config_text = "config none"
+    elif type(config) is list and all(type(item) is str for item in config):
+        config_text = (
+            f"config {_FUNCTION_CONFIG[0]}"
+            if config == list(_FUNCTION_CONFIG)
+            else f"config other ({len(config)} settings)"
+        )
+    else:
+        raise _unreadable("function")
+    found = (
+        f"owner {_printable(owner)}, language {_printable(language)},"
+        f" SECURITY {'DEFINER' if _bool(security_definer, 'function') else 'INVOKER'},"
+        f" {config_text},"
+        f" body {'of schema_v1.sql' if source == body else 'other'}"
+    )
+    expected = (
+        f"owner {_OWNER}, language plpgsql, SECURITY INVOKER,"
+        f" config {_FUNCTION_CONFIG[0]}, body of schema_v1.sql"
+    )
+    if found != expected:
+        return _missing(f"function {_REFUSE_FUNCTION}", expected, found)
+    return None
+
+
 def _check_protections(cur: _Cursor) -> Anomaly | None:
     """Check the protections of the log through the catalogue (B7, D88, D108).
 
-    Returns the first missing protection as a ``PROTECTION_MISSING`` anomaly, or
-    ``None`` when every protection is in place. The checks themselves are added by
-    subtask ST2 of s04 (plan of s04, "Protection check"); until then this function
-    checks nothing and returns ``None``.
+    Returns the first missing protection as a ``PROTECTION_MISSING`` anomaly (``seq``
+    ``None``, ``expected`` starting with the name of the protection), or ``None`` when
+    every protection is in place. Fixed order (plan of s04, "Protection check"):
+
+    1. the table is a permanent ordinary table;
+    2. the roles ``tracechain_owner``, ``tracechain_writer``, ``tracechain_reader`` and
+       the function ``tracechain.tracechain_refuse_change()`` exist (before any
+       privilege function or ``regprocedure``, which would raise);
+    3. each of the three triggers has exactly its definition: ``tgtype``, no column
+       list, no ``WHEN``, not internal, no argument, the function above, mode ``A``;
+    4. ``tracechain_writer`` holds exactly ``INSERT`` and ``SELECT``,
+       ``tracechain_reader`` exactly ``SELECT`` (table level), among the eight table
+       privileges (``MAINTAIN`` from PostgreSQL 17), column grants, memberships and
+       ``PUBLIC`` included;
+    5. the function: owner ``tracechain_owner``, ``plpgsql``, ``SECURITY INVOKER``,
+       ``search_path=pg_catalog, pg_temp``, body equal to the one of ``schema_sql()``;
+    6. row level security neither enabled nor forced;
+    7. the three roles are members of no role;
+    8. no rule on the table and no non-internal trigger other than the three.
+
+    Catalogue names are escaped to printable ASCII; the function body and its settings
+    are never printed. Raises ``VerifyError`` when the expected body cannot be read
+    from ``schema_sql()`` or the catalogue answers in an unexpected form.
     """
+    body = expected_function_body()
+
+    table = _check_table(cur)
+    if isinstance(table, Anomaly):
+        return table
+    table_oid = table
+
+    for role in _ROLES:
+        row = _fetch_one(cur, _ROLE_EXISTS, (role,), 1, "roles")
+        if row is None or not _bool(row[0], "roles"):
+            return _missing(f"role {role}", "exists", "missing")
+
+    row = _fetch_one(cur, _FUNCTION_OID, (), 1, "function")
+    if row is None:
+        raise _unreadable("function")
+    if row[0] is None:
+        return _missing(f"function {_REFUSE_FUNCTION}", "exists", "missing")
+    function_oid = row[0]
+    if type(function_oid) is not int:
+        raise _unreadable("function")
+
+    missing = _check_triggers(cur, table_oid, function_oid)
+    if missing is not None:
+        return missing
+
+    row = _fetch_one(cur, _SERVER_VERSION, (), 1, "server version")
+    version = row[0] if row is not None else None
+    if type(version) is not str or not version.isascii() or not version.isdigit():
+        raise _unreadable("server version")
+    missing = _check_privileges(cur, table_oid, int(version) >= _MAINTAIN_FROM_VERSION)
+    if missing is not None:
+        return missing
+
+    missing = _check_function(cur, function_oid, body)
+    if missing is not None:
+        return missing
+
+    row = _fetch_one(cur, _RLS_QUERY, (table_oid,), 2, "row level security")
+    if row is None:
+        raise _unreadable("row level security")
+    enabled = _bool(row[0], "row level security")
+    forced = _bool(row[1], "row level security")
+    if enabled or forced:
+        return _missing(
+            f"row level security on {_TABLE}",
+            "disabled, not forced",
+            f"{'enabled' if enabled else 'disabled'},"
+            f" {'forced' if forced else 'not forced'}",
+        )
+
+    for role in _ROLES:
+        groups = _fetch_names(cur, _MEMBERSHIPS_QUERY, (role,), "memberships")
+        if groups:
+            return _missing(f"memberships of {role}", "none", _names(groups))
+
+    rules = _fetch_names(cur, _RULES_QUERY, (table_oid,), "rules")
+    if rules:
+        return _missing(f"rules on {_TABLE}", "none", _names(rules))
+
+    others = _fetch_names(cur, _OTHER_TRIGGERS_QUERY, (table_oid,), "triggers")
+    if others:
+        return _missing(f"other triggers on {_TABLE}", "none", _names(others))
     return None
 
 
@@ -367,16 +745,18 @@ def _run(conninfo: str) -> Valid | Anomaly | _Failure:
         ):
             return _Failure(step, "session settings not applied")
 
-        step = "role_check"
-        refusal = _check_session_role(conn)
-        if refusal is not None:
-            return _Failure(step, refusal)
-
+        # B7: the protections are checked first; the session role check (D107) comes
+        # after them and before the chain is read.
         step = "protections"
         with conn.cursor() as cur:
             missing = _check_protections(cur)
         if missing is not None:
             return missing
+
+        step = "role_check"
+        refusal = _check_session_role(conn)
+        if refusal is not None:
+            return _Failure(step, refusal)
 
         step = "read_chain"
         with conn.cursor(name=_CURSOR_NAME, scrollable=False, withhold=False) as chain:
