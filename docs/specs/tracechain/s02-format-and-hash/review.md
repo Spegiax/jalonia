@@ -1,0 +1,23 @@
+# tracechain V1 - s02 Format and hash - choices made by the orchestration (D95)
+
+One line per point: what was chosen, why, how to undo.
+
+| # | Chosen | Why | How to undo |
+| --- | --- | --- | --- |
+| R1 | Code in private modules `_canonical.py` and `_entry.py`, public names re-exported by `jalonia.tracechain` | One public surface for s03, s04 and users; internals free to move | Rename the modules; the public names stay |
+| R2 | Error messages name the field and the rule, never the refused value | A refused value may be personal data (D73) and callers often log exceptions | Add the value to the message in `EntryValidationError` |
+| R3 | Text rules use `re.fullmatch` with ASCII classes; type checks are exact (`type(x) is ...`) | `$` accepts a trailing newline, `\d` accepts non-ASCII digits, `isinstance` accepts `bool` as `int` and subclasses with custom serialisation: all would let an invalid value through silently | Relax the checks in `_entry.py` and `_canonical.py` |
+| R4 | `prev_hash` equal to the genesis value if and only if `seq` is 1 | Direct reading of B1; a later entry pointing to the genesis value can only be an error or a forgery | Drop the "only if" half of the check |
+| R5 | `build_entry` requires `attrs` as a `dict`; mapping `None` to `{}` is left to s03's `append` (B5 default) | Validation never fixes a value silently (rule 3); the default belongs to the API that declares it | Accept `None` in `build_entry` |
+| R6 | First failure raised, fields checked in B1 order | Deterministic errors, simple tests | Collect all failures in one error |
+| R7 | `compute_entry_hash` checks canonical types only, not B1 rules | s04 must recompute the hash of a tampered row and report `HASH_MISMATCH`, not crash on validation | Call the validation inside it (s04 would then need its own path) |
+| R8 | Canonical form refuses nesting deeper than 32 objects | Format 1 needs 2 levels; deep input must give an explicit error, never `RecursionError` | Change the constant |
+| R9 | `format_ts` included in s02 | The `ts` text is part of format 1 (B1); s03 only calls it | Move it to s03 |
+| R10 | No Unicode normalisation in the canonical form | JCS does not normalise; normalising would be a silent change of the data | None needed: normalising would be a format change |
+| R11 | No CI change: s02 tests carry no `db` or `slow` marker, so they run in `tests-linux` and `macos` | Those two jobs are the "two machines" of TC-01 and TC-27 | Add a dedicated job |
+| R12 | `ts` strict: real calendar date required, second 60 refused | B1 asks for ISO 8601 UTC; a leap second or an impossible date can only come from a bug or a forgery | Relax the `ts` check |
+| R13 | Lower-case hexadecimal required in `prev_hash` | `entry_hash` is always written in lower case, so any other `prev_hash` cannot match a real entry | Accept upper case |
+| R14 | A direct `Entry(...)` call revalidates every field and recomputes the hash, refused if the given hash differs | Rule 4: a caller cannot hand s03 an entry with a forged hash (plan review M-2) | Remove the `__post_init__` check |
+| R15 | `compute_entry_hash` raises only `CanonicalFormError`, including for a wrong field set | s04 must tell a tampered row (anomaly, exit 1) from an execution error (exit 2) (plan review M-3) | Let other exception types through |
+| R16 | Determinism subprocesses started with `-s -P` and an environment built from scratch, flags printed and asserted | `-I` and `-E` ignore `PYTHONHASHSEED` and `PYTHONUTF8`, so the test would pass without testing (plan review E-1) | Change the flags in `test_determinism.py` |
+| R17 | Mutation checks made by hand and listed in `progress.md` | A mutation tool would be a dependency (D64); the list makes the claim verifiable | Drop the list |
