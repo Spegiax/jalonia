@@ -12,6 +12,7 @@ Task start (UTC): 2026-12-25T17:25:38Z.
 | ST4 - Threat model and compliance, EN and FR | Simple | Done | ef863ed, 07df941 |
 | Review fixes (code review 1 to 7, security review 1, 4 to 7) | Critical | Done | 91d5d36 |
 | MD5, SHA-1, hex and base64 of the clear value (D112) | Critical | Done | 9f4b5eb |
+| Review fixes of 9f4b5eb (silent skip removed, 4 alignments tested, URL-safe case, precondition message) | Critical | Done | ce1fa3c |
 
 ## Mutation checks
 
@@ -25,11 +26,12 @@ One line per mutation: mutation made by hand on the search, tests that failed. A
 - SHA-256 of whole values only: `test_sha256_of_every_substring_form_is_found[four-gram]` failed.
 - MD5 removed: 9 tests failed, control `trace-id-email-md5` among them.
 - Base64 decoding of the clear value removed: 7 tests failed, control `actor-name-base64` among them.
+- Base64 alignments `range(4)` reduced to `range(2)`: `[base64-misaligned-2]` and `[base64-misaligned-3]` failed.
 - `entry_hash` exemption granted without the recompute check: `test_tc34_search_exempts_only_verified_hashes[entry-hash]` failed.
 
 ## Local runs (macOS, PostgreSQL 18.7, own container on port 5435, E05)
 
-- Fast suite: 1812 passed, 2 skipped (Linux-only and PG version check), 28 deselected.
+- Fast suite: 1845 passed after D112 (1812 before), 2 skipped (Linux-only and PG version check), 28 deselected.
 - Slow suite: 28 passed (TC-29 with `TRACECHAIN_TEST_PG_RESTART` pointed at the container).
 - Licence check: passed, 15 distributions. Dependency audit (pip-audit, hashed install, as the CI job): no known vulnerability.
 - TC-34 alone: about 3.3 s, of which about 3 s build the needles, once per session.
