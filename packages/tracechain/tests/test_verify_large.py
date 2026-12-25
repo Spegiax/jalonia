@@ -39,6 +39,7 @@ from psycopg import Connection
 PgConnection = Connection[tuple[object, ...]]
 ChainCheck = Callable[[], int]
 RecordProperty = Callable[[str, object], None]
+JsonLine = Callable[[str, dict[str, object] | None], dict[str, object]]
 
 pytestmark = [pytest.mark.db, pytest.mark.slow]
 
@@ -277,9 +278,17 @@ def run_command(dsn: Dsn) -> CommandRun:
     return launch([str(command), "verify"], environment)
 
 
-def assert_command_ok(run: CommandRun, count: int, last_hash: str) -> None:
-    assert run.stdout == (
-        f"OK entries={count} last_seq={count} last_entry_hash={last_hash}\n"
+def assert_command_ok(
+    json_line: JsonLine, run: CommandRun, count: int, last_hash: str
+) -> None:
+    json_line(
+        run.stdout,
+        {
+            "result": "ok",
+            "entries": count,
+            "last_seq": count,
+            "last_entry_hash": last_hash,
+        },
     )
     assert run.stderr == ""
     assert run.returncode == 0
@@ -290,6 +299,7 @@ def test_tc32_verify_100000_entries_in_constant_memory(
     pg_admin: PgConnection,
     chain_check: ChainCheck,
     record_property: RecordProperty,
+    json_line: JsonLine,
 ) -> None:
     reader = pg_tracechain.reader
 
@@ -301,7 +311,7 @@ def test_tc32_verify_100000_entries_in_constant_memory(
     assert verify(reader.reveal()) == small_expected
     small_peak = traced_verify_peak(reader, small_expected)
     small_run = run_command(reader)
-    assert_command_ok(small_run, SMALL, small_hash)
+    assert_command_ok(json_line, small_run, SMALL, small_hash)
 
     large_hash = fill(pg_admin, SMALL + 1, LARGE - SMALL, small_hash)
     assert chain_check() == LARGE
@@ -320,7 +330,7 @@ def test_tc32_verify_100000_entries_in_constant_memory(
         f" {large_peak} B; command peak RSS {small_run.rss} B -> {large_run.rss} B"
     )
 
-    assert_command_ok(large_run, LARGE, large_hash)
+    assert_command_ok(json_line, large_run, LARGE, large_hash)
     # (a) Python allocations of verify() do not grow with the log.
     assert large_peak < MAX_RATIO * small_peak, (
         f"(a) traced peak grew: {small_peak} B at {SMALL}, {large_peak} B at {LARGE}"

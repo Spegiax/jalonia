@@ -12,6 +12,7 @@ Task start (UTC): 2026-12-24T21:19:03Z. PR opened (UTC): 2026-12-24T23:22:55Z.
 | ST5 - s03 scenarios with verify, TC-32 | Critical | Done; the two TC-32 mutations were not run at the ST5 commit (review.md V1), they were run with the review fixes (below) | a255b16 |
 | Review fixes (security review A to F and second pass, code review G) | Critical | Done | 505112e, 5ce22cc |
 | CI fix: TC-32 (b) measured through `tests/rss_launcher.py` (review.md R9) | Critical | Done | - |
+| JSON output of `tracechain verify` (Victor's decision of 2026-12-25, review.md V7, R5; D109) | Critical | Done | - |
 
 ## Mutation checks
 
@@ -40,6 +41,7 @@ One line per mutation: subtask, mutation made by hand, test that failed.
 - ST5 (run with the review fixes): rows read by `fetchall`: `test_tc32_verify_100000_entries_in_constant_memory` failed on (a), traced peak 10,801,698 B at 10,000 and 110,990,908 B at 100,000. Client-side cursor iterated row by row: the same test failed on (b), peak RSS 43,945,984 B at 10,000 and 91,406,336 B at 100,000 ((a) passed, as the plan expects).
 - Second security pass: ownership check removed (owner of the table and of the schema never compared): `test_tc33_missing_protection_is_reported[table-owned-by-a-writer-login]` and `[schema-owned-by-a-writer-login]` failed (`verify` returned `Valid`). `WrongObjectType` handler of the lock removed: `[table-replaced-by-a-sequence]` and `[table-replaced-by-an-index]` failed with `VerifyError` step `protections`, `WrongObjectType` (exit 2 instead of 1).
 - CI fix (run on macOS with the launcher of R9, 2026-12-25): client-side cursor iterated row by row: `test_tc32_verify_100000_entries_in_constant_memory` failed on (b), peak RSS 43,982,848 B at 10,000 and 91,529,216 B at 100,000. Not run on Linux (no Linux run, see TC-32 measures).
+- JSON output (2026-12-25): `ensure_ascii=False` in `_line` of `_cli.py`: `test_escape_sequence_and_non_ascii_name_are_escaped`, `test_escape_sequence_in_an_error_reason_is_escaped` and both cases of `test_output_bytes_are_printable_ascii` failed (raw ESC and non-ASCII characters in the line). `test_catalogue_name_with_escape_and_non_ascii_is_printed_escaped` stayed green, as expected: `_verify.py` escapes the name first (R12), the JSON escaping is the second layer. `_cli.py` restored from a copy (checked identical).
 - Every mutation was made on a copy and `_verify.py` was restored from it after each run (checked identical).
 
 ## TC-32 measures

@@ -58,6 +58,7 @@ class TracechainDsns(Protocol):
 
 
 RunVerify = Callable[[Dsn | str | None], Completed]
+JsonLine = Callable[[str, dict[str, object] | None], dict[str, object]]
 
 
 pytestmark = pytest.mark.db
@@ -442,6 +443,7 @@ def test_tc30_clock_going_backwards(
     writer_journal: Journal,
     chain_check: ChainCheck,
     run_verify: RunVerify,
+    json_line: JsonLine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     moments: Iterator[datetime] = iter(
@@ -462,8 +464,14 @@ def test_tc30_clock_going_backwards(
     # s04: the command, run as the reader, also finds the chain valid (R7: check_chain
     # stays as the independent oracle).
     completed = run_verify(pg_tracechain.reader)
-    assert completed.stdout == (
-        f"OK entries=2 last_seq=2 last_entry_hash={second.entry_hash}\n"
+    json_line(
+        completed.stdout,
+        {
+            "result": "ok",
+            "entries": 2,
+            "last_seq": 2,
+            "last_entry_hash": second.entry_hash,
+        },
     )
     assert completed.stderr == ""
     assert completed.returncode == 0

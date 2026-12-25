@@ -1,21 +1,27 @@
 """The ``tracechain`` command (contract B7; decisions D106, D107).
 
 ``tracechain verify`` takes no option in V1. It reads the connection string from the
-environment variable ``TRACECHAIN_DSN`` only (D106), runs ``verify``, prints one line.
+environment variable ``TRACECHAIN_DSN`` only (D106), runs ``verify``, prints one line:
+one JSON object, then a newline (review.md R5, V7).
 
-| Result | Stream | Line | Exit code |
-| --- | --- | --- | --- |
-| Valid log | stdout | ``OK entries=<n> last_seq=<seq> last_entry_hash=<hash>`` | 0 |
-| Empty log | stdout | ``OK entries=0`` | 0 |
-| Anomaly | stdout | ``ANOMALY type=<type> seq=<seq or -> expected=<e> found=<f>`` | 1 |
-| Execution error | stderr | ``ERROR <step>: <reason>`` | 2 |
+- Valid log, stdout, exit 0:
+  ``{"result":"ok","entries":N,"last_seq":S,"last_entry_hash":H}``.
+- Empty log, stdout, exit 0:
+  ``{"result":"ok","entries":0,"last_seq":null,"last_entry_hash":null}``.
+- Anomaly, stdout, exit 1:
+  ``{"result":"anomaly","type":T,"seq":S or null,"expected":E,"found":F}``.
+- Execution error, stderr, exit 2: ``{"result":"error","step":P,"reason":R}``.
 
-Exit code 0 means a valid log and nothing else (rule 3): a usage error, a missing
-variable, any ``VerifyError`` and any exception not foreseen exit 2. No line ever holds
-the connection string, a driver message or an argument given on the command line: an
-argument may hold a password typed by mistake, so a usage error prints a fixed message
-and never repeats what was given. Every line is reduced to printable ASCII, so nothing
-printed can drive a terminal.
+The keys come in the order shown. Exit code 0 means a valid log and nothing else
+(rule 3): a usage error, a missing variable, any ``VerifyError``, a result that is not
+self-consistent and any exception not foreseen exit 2. No line ever holds the
+connection string, a driver message or an argument given on the command line: an
+argument may hold a password typed by mistake, so a usage error prints the fixed
+reason ``usage: tracechain verify`` at step ``arguments`` and never repeats what was
+given. Lines are written by ``json.dumps`` with ``ensure_ascii=True``: every character
+outside printable ASCII (control characters, DEL, non-ASCII) is written as a ``\\uXXXX``
+or ``\\n``-style escape, so nothing printed can drive a terminal, and ``"`` and ``\\``
+are escaped too, so a printed value cannot be mistaken for another key.
 
 Output is flushed before the exit code is returned: a line that cannot be written
 (closed pipe, full disk) exits 2, never 0 or 1, and so does a missing ``sys.stdout``
@@ -27,6 +33,7 @@ without checking anything.
 
 import argparse
 import contextlib
+import json
 import os
 import sys
 from typing import NoReturn
@@ -75,38 +82,59 @@ def _parser() -> _Parser:
     return parser
 
 
-def _printable(text: str) -> str:
-    """``text`` with every character outside printable ASCII escaped."""
-    return "".join(
-        char if " " <= char <= "~" else char.encode("unicode_escape").decode("ascii")
-        for char in text
-    )
+def _line(fields: dict[str, object]) -> str:
+    """``fields`` as one JSON object on one line, keys in the order given.
+
+    ``ensure_ascii=True`` escapes every character outside printable ASCII, so the line
+    is made of printable ASCII only (it replaces the reduction of R23, see R5).
+    """
+    return json.dumps(fields, ensure_ascii=True, separators=(",", ":"), sort_keys=False)
 
 
-def _valid_line(result: Valid) -> str | None:
-    """The OK line, or ``None`` when the result is not self-consistent."""
+def _valid_fields(result: Valid) -> dict[str, object] | None:
+    """The fields of the ok line, or ``None`` when the result is not self-consistent."""
     count, last_seq, last_hash = result.count, result.last_seq, result.last_hash
     if type(count) is not int or count < 0:
         return None
     if count == 0:
         if last_seq is not None or last_hash is not None:
             return None
-        return "OK entries=0"
-    if type(last_seq) is not int or type(last_hash) is not str:
+    elif type(last_seq) is not int or type(last_hash) is not str:
         return None
-    return f"OK entries={count} last_seq={last_seq} last_entry_hash={last_hash}"
+    return {
+        "result": "ok",
+        "entries": count,
+        "last_seq": last_seq,
+        "last_entry_hash": last_hash,
+    }
 
 
-def _anomaly_line(result: Anomaly) -> str:
-    seq = "-" if result.seq is None else str(result.seq)
-    return (
-        f"ANOMALY type={result.type} seq={seq}"
-        f" expected={result.expected} found={result.found}"
-    )
+def _anomaly_fields(result: Anomaly) -> dict[str, object] | None:
+    """The fields of the anomaly line, or ``None`` when the result is not consistent.
+
+    ``type``, ``expected`` and ``found`` must be text and ``seq`` an integer (never a
+    boolean) or ``None``, so the line always has the types listed above.
+    """
+    seq = result.seq
+    if seq is not None and type(seq) is not int:
+        return None
+    texts = (result.type, result.expected, result.found)
+    if any(type(text) is not str for text in texts):
+        return None
+    return {
+        "result": "anomaly",
+        "type": result.type,
+        "seq": seq,
+        "expected": result.expected,
+        "found": result.found,
+    }
 
 
-def _error(step: str, reason: str) -> int:
-    print(_printable(f"ERROR {step}: {reason}"), file=sys.stderr)
+def _error(step: object, reason: object) -> int:
+    if type(step) is not str or type(reason) is not str:
+        step, reason = "result", "inconsistent error"
+    fields: dict[str, object] = {"result": "error", "step": step, "reason": reason}
+    print(_line(fields), file=sys.stderr)
     return EXIT_ERROR
 
 
@@ -135,14 +163,15 @@ def _run(argv: list[str] | None) -> int:
         return _error(*failure)
 
     if isinstance(result, Anomaly):
-        print(_printable(_anomaly_line(result)))
+        anomaly = _anomaly_fields(result)
+        if anomaly is None:
+            return _error("result", "inconsistent anomaly result")
+        print(_line(anomaly))
         return EXIT_ANOMALY
-    # Anything that is not an Anomaly must be a self-consistent Valid; an object of
-    # another type fails on its attributes and ends in the last resort of main.
-    line = _valid_line(result)
-    if line is None:
+    valid = _valid_fields(result)
+    if valid is None:
         return _error("result", "inconsistent valid result")
-    print(_printable(line))
+    print(_line(valid))
     return EXIT_VALID
 
 

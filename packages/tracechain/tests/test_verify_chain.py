@@ -64,6 +64,7 @@ class TracechainDsns(Protocol):
 
 
 RunVerify = Callable[[Dsn | str | None], Completed]
+JsonLine = Callable[[str, dict[str, object] | None], dict[str, object]]
 
 
 # Helpers.
@@ -462,7 +463,7 @@ def test_conninfo_must_be_a_str() -> None:
 # ``tracechain verify`` command with the reader login.
 
 Row = dict[str, object]
-TamperCase = Callable[[PgConnection, Tamper, list[Row]], str]
+TamperCase = Callable[[PgConnection, Tamper, list[Row]], dict[str, object]]
 
 COLUMNS = (*HASHED_FIELDS, "entry_hash")
 # Text fields of an entry that verify must never print. seq, format_version and
@@ -556,17 +557,53 @@ def field_values(rows: list[Row]) -> set[str]:
 
 
 def assert_no_field_value(output: str, rows: list[Row]) -> None:
+    """No field value in the text values of ``output``, its JSON escapes decoded.
+
+    ``output`` has been checked by ``json_line`` before. The keys and the values of
+    ``result`` and ``type`` are fixed words compared in full by each test (``ok`` is
+    also the status of most entries), so they are left out; every other text value
+    (``expected``, ``found``, ``last_entry_hash``) is checked decoded, which also
+    covers a value that the JSON escaping would have written differently.
+    """
+    decoded = json.loads(output)
+    texts = [
+        value
+        for key, value in decoded.items()
+        if key not in ("result", "type") and type(value) is str
+    ]
     # A fixed message: the value itself is not repeated in the report.
-    if any(value in output for value in field_values(rows)):
+    if any(value in text for value in field_values(rows) for text in texts):
         pytest.fail("the output holds a field value of an entry", pytrace=False)
 
 
-def assert_anomaly_line(completed: Completed, anomaly_type: str, seq: int) -> None:
-    assert completed.stdout.startswith(
-        f"ANOMALY type={anomaly_type} seq={seq} expected="
-    )
-    assert completed.stdout.count("\n") == 1
-    assert completed.stdout.endswith("\n")
+def anomaly(
+    anomaly_type: str, seq: int | None, expected: str, found: str
+) -> dict[str, object]:
+    """The fields of an anomaly line, in their order (review.md R5, V7)."""
+    return {
+        "result": "anomaly",
+        "type": anomaly_type,
+        "seq": seq,
+        "expected": expected,
+        "found": found,
+    }
+
+
+def assert_anomaly_line(
+    json_line: JsonLine, completed: Completed, anomaly_type: str, seq: int
+) -> None:
+    """Exit 1, nothing on stderr, one anomaly line of ``anomaly_type`` at ``seq``."""
+    fields = json_line(completed.stdout, None)
+    assert list(fields) == ["result", "type", "seq", "expected", "found"]
+    assert [
+        (key, type(fields[key]), fields[key]) for key in ("result", "type", "seq")
+    ] == [
+        ("result", str, "anomaly"),
+        ("type", str, anomaly_type),
+        ("seq", int, seq),
+    ]
+    assert type(fields["expected"]) is str
+    assert type(fields["found"]) is str
     assert completed.stderr == ""
     assert completed.returncode == 1
 
@@ -578,6 +615,7 @@ def test_tc13_modified_entry_is_hash_mismatch(
     writer_journal: Journal,
     tamper: Tamper,
     run_verify: RunVerify,
+    json_line: JsonLine,
 ) -> None:
     before = build_log(writer_journal, pg_admin)
     target = before[TARGET_SEQ - 1]
@@ -590,11 +628,11 @@ def test_tc13_modified_entry_is_hash_mismatch(
     after = one_row(pg_admin, TARGET_SEQ)
     assert after == {**target, "status": "denied"}
     completed = run_verify(pg_tracechain.reader)
-    assert completed.stdout == (
-        f"ANOMALY type=HASH_MISMATCH seq=50 expected={hash_of(after)}"
-        f" found={target['entry_hash']}\n"
+    json_line(
+        completed.stdout,
+        anomaly("HASH_MISMATCH", 50, hash_of(after), str(target["entry_hash"])),
     )
-    assert_anomaly_line(completed, "HASH_MISMATCH", 50)
+    assert_anomaly_line(json_line, completed, "HASH_MISMATCH", 50)
     assert_no_field_value(completed.stdout, [*before, *all_rows(pg_admin)])
 
 
@@ -605,6 +643,7 @@ def test_tc14_modified_entry_with_recomputed_hash_is_broken_link(
     writer_journal: Journal,
     tamper: Tamper,
     run_verify: RunVerify,
+    json_line: JsonLine,
 ) -> None:
     before = build_log(writer_journal, pg_admin)
     target = before[TARGET_SEQ - 1]
@@ -619,11 +658,13 @@ def test_tc14_modified_entry_with_recomputed_hash_is_broken_link(
     assert changed == 1
     assert one_row(pg_admin, TARGET_SEQ) == forged
     completed = run_verify(pg_tracechain.reader)
-    assert completed.stdout == (
-        f"ANOMALY type=BROKEN_LINK seq=51 expected={forged['entry_hash']}"
-        f" found={target['entry_hash']}\n"
+    json_line(
+        completed.stdout,
+        anomaly(
+            "BROKEN_LINK", 51, str(forged["entry_hash"]), str(target["entry_hash"])
+        ),
     )
-    assert_anomaly_line(completed, "BROKEN_LINK", 51)
+    assert_anomaly_line(json_line, completed, "BROKEN_LINK", 51)
     assert_no_field_value(completed.stdout, [*before, *all_rows(pg_admin)])
 
 
@@ -634,6 +675,7 @@ def test_tc15_deleted_entry_is_seq_gap(
     writer_journal: Journal,
     tamper: Tamper,
     run_verify: RunVerify,
+    json_line: JsonLine,
 ) -> None:
     before = build_log(writer_journal, pg_admin)
     changed = tamper(
@@ -642,8 +684,8 @@ def test_tc15_deleted_entry_is_seq_gap(
     assert changed == 1
     assert all_rows(pg_admin) == [*before[: TARGET_SEQ - 1], *before[TARGET_SEQ:]]
     completed = run_verify(pg_tracechain.reader)
-    assert completed.stdout == "ANOMALY type=SEQ_GAP seq=51 expected=50 found=51\n"
-    assert_anomaly_line(completed, "SEQ_GAP", 51)
+    json_line(completed.stdout, anomaly("SEQ_GAP", 51, "50", "51"))
+    assert_anomaly_line(json_line, completed, "SEQ_GAP", 51)
     assert_no_field_value(completed.stdout, before)
 
 
@@ -654,6 +696,7 @@ def test_tc16_inserted_entry_is_broken_link(
     writer_journal: Journal,
     tamper: Tamper,
     run_verify: RunVerify,
+    json_line: JsonLine,
 ) -> None:
     before = build_log(writer_journal, pg_admin)
     # seq 50 to 100 moved up by one through a negative intermediate seq, so the
@@ -691,11 +734,16 @@ def test_tc16_inserted_entry_is_broken_link(
     after = all_rows(pg_admin)
     assert after == [*before[: TARGET_SEQ - 1], inserted, *shifted]
     completed = run_verify(pg_tracechain.reader)
-    assert completed.stdout == (
-        f"ANOMALY type=BROKEN_LINK seq=51 expected={inserted['entry_hash']}"
-        f" found={previous['entry_hash']}\n"
+    json_line(
+        completed.stdout,
+        anomaly(
+            "BROKEN_LINK",
+            51,
+            str(inserted["entry_hash"]),
+            str(previous["entry_hash"]),
+        ),
     )
-    assert_anomaly_line(completed, "BROKEN_LINK", 51)
+    assert_anomaly_line(json_line, completed, "BROKEN_LINK", 51)
     assert_no_field_value(completed.stdout, [*before, *after])
 
 
@@ -707,6 +755,7 @@ def test_tc20_deleting_the_last_entries_is_not_detected(
     chain_check: ChainCheck,
     tamper: Tamper,
     run_verify: RunVerify,
+    json_line: JsonLine,
 ) -> None:
     # Documents the limit of B9: a truncated tail leaves a valid chain. Stays green.
     before = build_log(writer_journal, pg_admin)
@@ -715,8 +764,14 @@ def test_tc20_deleting_the_last_entries_is_not_detected(
     assert all_rows(pg_admin) == before[:90]
     assert chain_check() == 90
     completed = run_verify(pg_tracechain.reader)
-    assert completed.stdout == (
-        f"OK entries=90 last_seq=90 last_entry_hash={before[89]['entry_hash']}\n"
+    json_line(
+        completed.stdout,
+        {
+            "result": "ok",
+            "entries": 90,
+            "last_seq": 90,
+            "last_entry_hash": before[89]["entry_hash"],
+        },
     )
     assert completed.stderr == ""
     assert completed.returncode == 0
@@ -732,6 +787,7 @@ def test_tc24_first_and_last_entry_modified(
     writer_journal: Journal,
     tamper: Tamper,
     run_verify: RunVerify,
+    json_line: JsonLine,
 ) -> None:
     before = build_log(writer_journal, pg_admin)
     target = before[seq - 1]
@@ -744,11 +800,11 @@ def test_tc24_first_and_last_entry_modified(
     after = one_row(pg_admin, seq)
     assert after == {**target, "status": "denied"}
     completed = run_verify(pg_tracechain.reader)
-    assert completed.stdout == (
-        f"ANOMALY type=HASH_MISMATCH seq={seq} expected={hash_of(after)}"
-        f" found={target['entry_hash']}\n"
+    json_line(
+        completed.stdout,
+        anomaly("HASH_MISMATCH", seq, hash_of(after), str(target["entry_hash"])),
     )
-    assert_anomaly_line(completed, "HASH_MISMATCH", seq)
+    assert_anomaly_line(json_line, completed, "HASH_MISMATCH", seq)
     assert_no_field_value(completed.stdout, [*before, *all_rows(pg_admin)])
 
 
@@ -834,6 +890,7 @@ def test_tc24_each_column_modified(
     writer_journal: Journal,
     tamper: Tamper,
     run_verify: RunVerify,
+    json_line: JsonLine,
 ) -> None:
     filled = frozenset({TARGET_SEQ}) if case.filled else frozenset()
     before = build_log(writer_journal, pg_admin, filled=filled)
@@ -856,7 +913,7 @@ def test_tc24_each_column_modified(
         after = one_row(pg_admin, TARGET_SEQ)
     assert after == {**target, case.column: case.value}
     completed = run_verify(pg_tracechain.reader)
-    assert_anomaly_line(completed, case.anomaly_type, case.seq)
+    assert_anomaly_line(json_line, completed, case.anomaly_type, case.seq)
     assert_no_field_value(completed.stdout, [*before, *all_rows(pg_admin)])
 
 
@@ -881,7 +938,9 @@ def test_tc24_cases_cover_every_column(
         assert any(not case.filled and case.value is not None for case in cases), column
 
 
-def swap_40_and_60(conn: PgConnection, tamper: Tamper, before: list[Row]) -> str:
+def swap_40_and_60(
+    conn: PgConnection, tamper: Tamper, before: list[Row]
+) -> dict[str, object]:
     # Contents swapped, seq kept: the two rows exchange their seq through a negative
     # intermediate value (entry_hash and seq are unique).
     assert (
@@ -903,35 +962,38 @@ def swap_40_and_60(conn: PgConnection, tamper: Tamper, before: list[Row]) -> str
     expected[39] = {**before[59], "seq": 40}
     expected[59] = {**before[39], "seq": 60}
     assert all_rows(conn) == expected
-    return (
-        f"ANOMALY type=BROKEN_LINK seq=40 expected={before[38]['entry_hash']}"
-        f" found={before[58]['entry_hash']}\n"
+    return anomaly(
+        "BROKEN_LINK", 40, str(before[38]["entry_hash"]), str(before[58]["entry_hash"])
     )
 
 
-def delete_first(conn: PgConnection, tamper: Tamper, before: list[Row]) -> str:
+def delete_first(
+    conn: PgConnection, tamper: Tamper, before: list[Row]
+) -> dict[str, object]:
     assert tamper("DELETE FROM tracechain.tracechain_entries WHERE seq = %s", (1,)) == 1
     assert all_rows(conn) == before[1:]
-    return "ANOMALY type=SEQ_GAP seq=2 expected=1 found=2\n"
+    return anomaly("SEQ_GAP", 2, "1", "2")
 
 
 def duplicate_last_at_next_seq(
     conn: PgConnection, tamper: Tamper, before: list[Row]
-) -> str:
+) -> dict[str, object]:
     # The other fields copied, entry_hash recomputed for seq 101 (unique key holds).
     copy: Row = {**before[99], "seq": 101}
     copy["entry_hash"] = hash_of(copy)
     assert tamper(INSERT_QUERY, entry_values(copy)) == 1
     assert all_rows(conn) == [*before, copy]
-    return (
-        f"ANOMALY type=BROKEN_LINK seq=101 expected={before[99]['entry_hash']}"
-        f" found={before[98]['entry_hash']}\n"
+    return anomaly(
+        "BROKEN_LINK",
+        101,
+        str(before[99]["entry_hash"]),
+        str(before[98]["entry_hash"]),
     )
 
 
 def exact_copy_of_last_without_keys(
     conn: PgConnection, tamper: Tamper, before: list[Row]
-) -> str:
+) -> dict[str, object]:
     # The primary key and the unique constraint dropped as superuser. They are not
     # protections checked by verify (structure, deferred): verify still reads the chain.
     for constraint in (
@@ -961,7 +1023,7 @@ def exact_copy_of_last_without_keys(
     )
     assert rows_at(conn, 100) == [before[99], before[99]]
     assert all_rows(conn) == [*before, before[99]]
-    return "ANOMALY type=SEQ_GAP seq=100 expected=101 found=100\n"
+    return anomaly("SEQ_GAP", 100, "101", "100")
 
 
 @pytest.mark.parametrize(
@@ -981,11 +1043,12 @@ def test_tc25_swap_delete_first_duplicate_last(
     writer_journal: Journal,
     tamper: Tamper,
     run_verify: RunVerify,
+    json_line: JsonLine,
 ) -> None:
     before = build_log(writer_journal, pg_admin)
-    expected_line = case(pg_admin, tamper, before)
+    expected = case(pg_admin, tamper, before)
     completed = run_verify(pg_tracechain.reader)
-    assert completed.stdout == expected_line
+    json_line(completed.stdout, expected)
     assert completed.stderr == ""
     assert completed.returncode == 1
     assert_no_field_value(completed.stdout, [*before, *all_rows(pg_admin)])
