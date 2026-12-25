@@ -12,5 +12,5 @@ Ideas kept out of the current version. No design work on them before the current
 | Configurable advisory lock key, several journals per database | s03 plan Q-5, D105 | 2026-12-24 |
 | `verify` protection check, rest of the s03 list: structure of the table (columns, types, keys), privileges of roles other than the three, event triggers, memberships of the login accounts other than the session of `verify` | s04 plan Q-3, D108 | 2026-12-24 |
 | `verify` checks the B1, B3 and B4 rules of format 1 on each row (new anomaly type, contract change) | s04 security review, review.md V6 | 2026-12-24 |
-| TC-34, wider leak search: other algorithms (MD5, SHA-1, SHA-512, UUID3 and UUID5), base64 and hex of the clear value, uppercase and other normalisations before hashing, reversed, split or transliterated forms, windows shorter than 16 hex characters | s06 security review | 2026-12-25 |
+| TC-34, wider leak search: other algorithms (SHA-512, UUID3 and UUID5), uppercase and other normalisations before hashing, reversed, split or transliterated forms, windows shorter than 16 hex characters (MD5, SHA-1, hex and base64 of the clear value brought into V1 by Victor, D112) | s06 security review | 2026-12-25 |
 | TC-34 on the anomaly path of `verify` (output of a tampered log), and in PostgreSQL server logs, WAL and backups | s06 security review | 2026-12-25 |

@@ -11,6 +11,7 @@ Task start (UTC): 2026-12-25T17:25:38Z.
 | ST3b - Refused attempts | Critical | Done | 83ceb90 |
 | ST4 - Threat model and compliance, EN and FR | Simple | Done | ef863ed, 07df941 |
 | Review fixes (code review 1 to 7, security review 1, 4 to 7) | Critical | Done | 91d5d36 |
+| MD5, SHA-1, hex and base64 of the clear value (D112) | Critical | Done | 9f4b5eb |
 
 ## Mutation checks
 
@@ -22,6 +23,8 @@ One line per mutation: mutation made by hand on the search, tests that failed. A
 - `verify` stdout not searched: the 6 unit controls on stdout and `test_last_entry_hash_is_exempt_only_when_checked` failed.
 - Exemption extended to every column (before the review fixes): 7 controls failed, `attrs-iban-digits`, `duration-iban-digits` and `trace-id-iban-digits` among them; after the fixes: 10 tests failed, the 2 `exempts_only_verified_hashes` cases and `reads_a_table_added_to_the_schema` included.
 - SHA-256 of whole values only: `test_sha256_of_every_substring_form_is_found[four-gram]` failed.
+- MD5 removed: 9 tests failed, control `trace-id-email-md5` among them.
+- Base64 decoding of the clear value removed: 7 tests failed, control `actor-name-base64` among them.
 - `entry_hash` exemption granted without the recompute check: `test_tc34_search_exempts_only_verified_hashes[entry-hash]` failed.
 
 ## Local runs (macOS, PostgreSQL 18.7, own container on port 5435, E05)

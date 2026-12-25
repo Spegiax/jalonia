@@ -96,6 +96,7 @@ Statuts : « active » = acté dans la vision long terme. « repoussée en V2 »
 | D109 | 2026-12-25 | tracechain | La sortie de `tracechain verify` est en JSON : un objet d'une ligne sur stdout (result ok ou anomaly), un objet result error sur stderr pour la sortie 2 ; codes de sortie inchangés | Lisible par un script sans découpage fragile ; json de la bibliothèque standard ; ensure_ascii échappe les caractères de contrôle (revue s04, V7) | active |
 | D110 | 2026-12-25 | tracechain | V1 : TLS de la connexion de verify documenté (sslmode=verify-full, channel_binding=require), pas imposé ; les règles de format B1, B3, B4 ne sont pas contrôlées par verify, limite écrite dans le modèle de menace | Usage V1 local ; un contrôle imposé ou un contrôle de format change le contrat, reporté en V2 (revue s04, V5 et V6) | active |
 | D111 | 2026-12-25 | tracechain | Nouveau cas TC-34 : un faux prompt tenu par un agent fictif ne se retrouve ni dans les colonnes stockées, ni dans la sortie de verify, ni en fragment de plus de 3 caractères, ni en SHA-256 | Prouver D04 et D73 de bout en bout | active |
+| D112 | 2026-12-25 | tracechain | TC-34 cherche aussi les hash tronqués (fenêtres de 16 caractères hex) dans toutes les colonnes, MD5 et SHA-1 en plus de SHA-256, et l'hex et le base64 de la valeur en clair ; les autres formes restent dans deferred.md | Le pseudonyme dérivé d'un hash d'email et l'encodage simple sont les fuites les plus probables (revues de code et de sécurité s06) | active |
 
 ## Points ouverts
 
