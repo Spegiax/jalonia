@@ -132,7 +132,7 @@ Report TC-20 as "PASS (documented limit)", never as a detection.
 
 | Invariant (`docs/SECURITY.md`) | Proof in V1 | Missing |
 | --- | --- | --- |
-| No prompt, response or personal value stored, not even as a hash | Format 1 refuses free text on append: TC-03 to TC-06 and TC-26 (`test_entry_validation.py`, `test_canonical.py`), TC-11 (`test_append.py`: nothing written on refusal) | No test appends the fictional agent's trace and then scans every stored column for a fictional prompt string. A direct INSERT by the writer role bypasses format 1 and `verify` does not check it (`docs/deferred.md`) |
+| No prompt, response or personal value stored, not even as a hash | Format 1 refuses free text on append: TC-03 to TC-06 and TC-26 (`test_entry_validation.py`, `test_canonical.py`), TC-11 (`test_append.py`: nothing written on refusal) | No test yet appends the fictional agent's trace and then scans every stored column, and the output of `verify`, for a fictional prompt, its fragments and its SHA-256. Approved by Victor on 2026-12-25 as a new contract test case (TC-34), to be built in its own PR; until it exists, report it as NOT PRESENT. A direct INSERT by the writer role bypasses format 1 and `verify` does not check it (`docs/deferred.md`) |
 | No prompt content in the OpenTelemetry exports | **NOT TESTABLE IN V1**: there is no OpenTelemetry integration (contract V1, excluded scope; D12) | The whole OpenTelemetry integration and its export test |
 | Tamper-evident log | Step 4 | Detection of a deleted tail and of a full rewrite needs signatures (D63) and anchoring (D36), both V2 |
 | Synchronous verification before sensitive actions | **NOT APPLICABLE IN V1** (D35 deferred to V2) | Verification API, reconciliation, failure mode |
