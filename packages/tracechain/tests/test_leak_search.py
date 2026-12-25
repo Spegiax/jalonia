@@ -69,6 +69,8 @@ class Parts(Protocol):
     def verify_haystacks(
         self,
     ) -> Callable[[subprocess.CompletedProcess[str], str | None], list[object]]: ...
+    @property
+    def check_outside(self) -> Callable[[Iterable[tuple[str, str, str]]], None]: ...
 
 
 NeedlesFactory = Callable[[Mapping[str, str], Iterable[str]], Needles]
@@ -136,15 +138,11 @@ def test_compact_iban_is_searched(leak_parts: Parts, needles: Needles) -> None:
     _expect(_hits(leak_parts, needles, f"zz{compact}zz"), [("fragment", len(compact))])
 
 
-def test_ts_mode_skips_fragments_of_digits_only(
-    leak_parts: Parts, needles: Needles
-) -> None:
-    _expect(_hits(leak_parts, needles, "3141", fragments="not_digits"), [])
-    _expect(_hits(leak_parts, needles, "3141"), [("fragment", 4)])
-    _expect(
-        _hits(leak_parts, needles, "zz-nerval-zz", fragments="not_digits"),
-        [("fragment", 6)],
-    )
+def test_digits_only_fragment_is_found(leak_parts: Parts, needles: Needles) -> None:
+    # No column is exempt from digits (ts included): 4 digits of the IBAN are a hit.
+    stack = leak_parts.haystack("t", "ts", "1", "zz-3141-zz")
+    found = [(hit.kind, hit.length) for hit in leak_parts.search(needles, [stack])]
+    _expect(found, [("fragment", 4)])
 
 
 def test_exempt_mode_skips_fragments_only(leak_parts: Parts, needles: Needles) -> None:
@@ -213,21 +211,33 @@ def test_sha256_of_three_characters_is_not_a_hit(
     _expect(_hits(leak_parts, needles, _sha("ner").hex()), [])
 
 
-def test_truncated_digest_is_found_in_a_hex_window_column(
+def test_truncated_digest_is_found_at_any_offset(
     leak_parts: Parts, needles: Needles
 ) -> None:
     digest = _sha(EMAIL).hex()
     for start in (0, 10, 48):
         window = "z" + digest[start : start + 16] + "z"
-        _expect(_hits(leak_parts, needles, window, hex_windows=True), [("sha256", 16)])
-    _expect(_hits(leak_parts, needles, "z" + digest[:15] + "z", hex_windows=True), [])
+        _expect(_hits(leak_parts, needles, window), [("sha256", 16)])
+    _expect(_hits(leak_parts, needles, "z" + digest[:15] + "z"), [])
 
 
-def test_truncated_digest_is_not_looked_up_elsewhere(
-    leak_parts: Parts, needles: Needles
+TRUNCATED: dict[str, tuple[str, str]] = {
+    "actor-32-hex": ("actor", "user:" + _sha(EMAIL).hex()[:32]),
+    "error-code-16-hex-upper": ("error_code", _sha(EMAIL).hex()[:16].upper()),
+    "verify-output": ("stdout:found", _sha(NAME).hex()[20:36]),
+}
+
+
+@pytest.mark.parametrize("case", list(TRUNCATED))
+def test_truncated_digest_is_found_in_every_column(
+    case: str, leak_parts: Parts, needles: Needles
 ) -> None:
-    # Q-6: the 16-hex windows are looked up in the columns a caller fills with hex.
-    _expect(_hits(leak_parts, needles, "z" + _sha(EMAIL).hex()[:16] + "z"), [])
+    # Q-6 widened: the windows are looked up in every value, not only hex columns.
+    column, text = TRUNCATED[case]
+    stack = leak_parts.haystack("t", column, "5", text)
+    found = [(hit.kind, hit.length) for hit in leak_parts.search(needles, [stack])]
+    if ("sha256", 16) not in found:
+        pytest.fail(f"the truncated digest in {column} was missed", pytrace=False)
 
 
 # Precondition and needles.
@@ -245,9 +255,11 @@ def test_precondition_fails_on_a_prompt_that_collides_with_the_vocabulary(
             leak_needles(values, vocabulary)
         except pytest.fail.Exception as error:
             if str(error) != PRECONDITION:
-                pytest.fail("the precondition failed with another message")
+                pytest.fail(
+                    "the precondition failed with another message", pytrace=False
+                )
         else:
-            pytest.fail("the precondition accepted a colliding prompt")
+            pytest.fail("the precondition accepted a colliding prompt", pytrace=False)
 
 
 @pytest.mark.parametrize("values", [{}, {"short": "abc"}], ids=["empty", "short"])
@@ -261,16 +273,14 @@ def test_needles_refuse_an_empty_or_short_value(
 def test_labels_and_reprs_hold_no_matched_text(
     leak_parts: Parts, needles: Needles
 ) -> None:
-    stack = leak_parts.haystack(
-        "tracechain.tracechain_entries", "attrs", "5", PROMPT, hex_windows=True
-    )
+    stack = leak_parts.haystack("tracechain.tracechain_entries", "attrs", "5", PROMPT)
     hits = leak_parts.search(needles, [stack])
     if not hits:
-        pytest.fail("the prompt itself gave no hit")
+        pytest.fail("the prompt itself gave no hit", pytrace=False)
     shown = [repr(needles), repr(stack), *(hit.label for hit in hits)]
     shown.extend(repr(hit) for hit in hits)
     if any(needles.has_fragment(text) for text in shown):
-        pytest.fail("a label or a repr holds a fragment of the prompt")
+        pytest.fail("a label or a repr holds a fragment of the prompt", pytrace=False)
 
 
 def test_search_refuses_a_haystack_that_is_not_text(
@@ -294,7 +304,9 @@ def test_catalogue_reads_tables_and_skips_indexes_and_sequences(
         {"entries": ENTRIES_COLUMNS, "parted": [("n", "integer"), ("m", "smallint")]},
     )
     if tables != ["entries", "parted"]:
-        pytest.fail("the catalogue check did not keep exactly the two tables")
+        pytest.fail(
+            "the catalogue check did not keep exactly the two tables", pytrace=False
+        )
 
 
 @pytest.mark.parametrize("kind", ["v", "m", "f", "c", "t", "x"])
@@ -407,7 +419,9 @@ def test_leak_in_the_output_of_verify_is_found(
 ) -> None:
     stdout, stderr, expected = OUTPUT_LEAKS[leak_id]
     if expected not in _verify_hits(leak_parts, needles, stdout, stderr, LAST_HASH):
-        pytest.fail(f"the leak {leak_id} in the output of verify was missed")
+        pytest.fail(
+            f"the leak {leak_id} in the output of verify was missed", pytrace=False
+        )
 
 
 def test_last_entry_hash_is_exempt_only_when_checked(
@@ -415,8 +429,34 @@ def test_last_entry_hash_is_exempt_only_when_checked(
 ) -> None:
     # LAST_HASH holds digits of the IBAN: a fragment hit unless it is the checked hash.
     if _verify_hits(leak_parts, needles, VALID_LINE, "", LAST_HASH):
-        pytest.fail("the checked last_entry_hash gave a hit")
+        pytest.fail("the checked last_entry_hash gave a hit", pytrace=False)
     expected = ("verify", "stdout:last_entry_hash", "1", "fragment")
     for last in (None, "sha256:" + "ab" * 32):
         if expected not in _verify_hits(leak_parts, needles, VALID_LINE, "", last):
-            pytest.fail("an unchecked last_entry_hash was exempt")
+            pytest.fail("an unchecked last_entry_hash was exempt", pytrace=False)
+
+
+# Deny by default beyond the schema.
+
+
+def test_relations_outside_the_schema_are_allowed_only_in_system_schemas(
+    leak_parts: Parts,
+) -> None:
+    leak_parts.check_outside(
+        [
+            ("pg_catalog", "pg_class", "r"),
+            ("information_schema", "tables", "v"),
+            ("pg_toast", "pg_toast_1", "t"),
+            ("tracechain", "tracechain_entries", "r"),
+            ("public", "some_index", "i"),
+            ("public", "some_sequence", "S"),
+        ]
+    )
+
+
+@pytest.mark.parametrize("kind", ["r", "p", "v", "m", "f"])
+def test_relation_holding_data_outside_the_schema_fails(
+    kind: str, leak_parts: Parts
+) -> None:
+    with pytest.raises(pytest.fail.Exception):
+        leak_parts.check_outside([("public", "stray", kind)])

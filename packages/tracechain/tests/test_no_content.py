@@ -18,6 +18,7 @@ Every value is fictional (rule 1). No assert prints a needle, a hit or an error 
 
 import hashlib
 import json
+import logging
 import re
 import secrets
 import subprocess
@@ -72,6 +73,9 @@ ENTRIES_COLUMNS = (*HASHED_FIELDS, "entry_hash")
 STEPS = 5
 MAX_DURATION_MS = 999
 _YEAR_LIKE = re.compile(r"(?:19|20)[0-9]{2}", re.ASCII)
+_TS = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", re.ASCII
+)
 
 
 class Dsn(Protocol):
@@ -126,6 +130,7 @@ NeedlesFactory = Callable[[Mapping[str, str], Iterable[str]], Needles]
 LeakScan = Callable[[PgConnection, Needles, Completed], Scan]
 RunVerify = Callable[[Dsn | str | None], Completed]
 JsonLine = Callable[[str, dict[str, object] | None], dict[str, object]]
+Tamper = Callable[[str, tuple[object, ...]], int]
 
 
 def _iban_key_is_valid(iban: str) -> bool:
@@ -273,6 +278,8 @@ def check_read_not_blind(
                     pytrace=False,
                 )
     start, end = window
+    if any(_TS.fullmatch(entry.ts) is None for entry in entries):
+        pytest.fail("a ts is not in the exact B1 format", pytrace=False)
     if any(not start <= entry.ts <= end for entry in entries):
         pytest.fail("a ts is outside the time window of the test", pytrace=False)
 
@@ -371,6 +378,14 @@ LEAKS: dict[str, tuple[dict[str, object], tuple[str, str, int]]] = {
     "attrs-hex-letters": (
         {"attrs": {"step": 5, "tool": HEX_LETTERS}},
         ("attrs", "fragment", len(HEX_LETTERS)),
+    ),
+    "actor-email-sha256-truncated": (
+        {"actor": "user:" + EMAIL_SHA256[:32]},
+        ("actor", "sha256", 16),
+    ),
+    "error-code-email-sha256-truncated": (
+        {"status": "error", "error_code": EMAIL_SHA256[:16].upper()},
+        ("error_code", "sha256", 16),
     ),
 }
 
@@ -476,8 +491,12 @@ def test_tc34_refused_attempt_leaves_no_content(
     leak_needles: NeedlesFactory,
     leak_scan: LeakScan,
     leak_parts: Parts,
+    capfd: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    recwarn: pytest.WarningsRecorder,
 ) -> None:
     needles = prompt_needles(leak_needles)
+    caplog.set_level(logging.DEBUG)
     agent = FictionalAgent(PROMPT, needles)
     agent.run(writer_journal)
     if _row_count(pg_admin) != STEPS:
@@ -497,6 +516,11 @@ def test_tc34_refused_attempt_leaves_no_content(
         writer_journal.append(**fields)  # type: ignore[arg-type]
     except EntryValidationError as error:
         refusal = error
+    except Exception:
+        raise pytest.fail.Exception(
+            f"attempt {attempt_id} raised another exception than EntryValidationError",
+            pytrace=False,
+        ) from None
     if refusal is None:
         pytest.fail(f"attempt {attempt_id} was accepted", pytrace=False)
     if (refusal.field, refusal.rule) != (expected_field, expected_rule):
@@ -504,14 +528,27 @@ def test_tc34_refused_attempt_leaves_no_content(
             f"attempt {attempt_id} was refused for another field or rule",
             pytrace=False,
         )
+    # What the run and the refusal left on stdout, stderr, the logs and the warnings.
+    out, err = capfd.readouterr()
+    side_texts = [
+        out,
+        err,
+        caplog.text,
+        *(record.getMessage() for record in caplog.records),
+        *(str(warning.message) for warning in recwarn),
+    ]
     haystacks = [
         leak_parts.haystack("error", attempt_id, str(number), text)
         for number, text in enumerate(_error_texts(refusal), start=1)
     ]
+    haystacks.extend(
+        leak_parts.haystack("output", attempt_id, str(number), text)
+        for number, text in enumerate(side_texts, start=1)
+    )
     hits = leak_parts.search(needles, haystacks)
     if hits:
         pytest.fail(
-            "the refusal holds content of the prompt: "
+            "the refusal or its output holds content of the prompt: "
             + "; ".join(hit.label for hit in hits),
             pytrace=False,
         )
@@ -527,3 +564,117 @@ def test_tc34_refused_attempt_leaves_no_content(
             + "; ".join(hit.label for hit in scan.hits),
             pytrace=False,
         )
+
+
+# The exemptions of entry_hash and prev_hash hold only for verified values: a stored
+# value changed by a superuser (triggers disabled for the UPDATE only, then restored by
+# the tamper fixture) is searched in full.
+TAMPERED_HASH = "sha256:" + DIGITS + "a" * (64 - len(DIGITS))
+TAMPERS = {
+    "entry-hash": (
+        "UPDATE tracechain.tracechain_entries SET entry_hash = %s WHERE seq = 5",
+        "entry_hash",
+    ),
+    "prev-hash": (
+        "UPDATE tracechain.tracechain_entries SET prev_hash = %s WHERE seq = 5",
+        "prev_hash",
+    ),
+}
+
+
+@pytest.mark.db
+@pytest.mark.parametrize("tamper_id", list(TAMPERS))
+def test_tc34_search_exempts_only_verified_hashes(
+    tamper_id: str,
+    pg_tracechain: TracechainDsns,
+    pg_admin: PgConnection,
+    writer_journal: Journal,
+    run_verify: RunVerify,
+    leak_needles: NeedlesFactory,
+    leak_scan: LeakScan,
+    tamper: Tamper,
+) -> None:
+    needles = prompt_needles(leak_needles)
+    run_agent_and_verify(writer_journal, needles, run_verify, pg_tracechain.reader)
+    query, column = TAMPERS[tamper_id]
+    if tamper(query, (TAMPERED_HASH,)) != 1:
+        pytest.fail("the tamper did not change exactly one row", pytrace=False)
+    completed = run_verify(pg_tracechain.reader)
+    if completed.returncode != 1:
+        pytest.fail("tracechain verify did not report the anomaly", pytrace=False)
+    scan = leak_scan(pg_admin, needles, completed)
+    found = {
+        (hit.where, hit.column, hit.row, hit.kind, hit.length) for hit in scan.hits
+    }
+    if (ENTRIES, column, str(STEPS), "fragment", len(DIGITS)) not in found:
+        pytest.fail(
+            f"the search exempted an unverified {column} at seq {STEPS}; hits: "
+            + "; ".join(hit.label for hit in scan.hits),
+            pytrace=False,
+        )
+    elsewhere = [
+        hit
+        for hit in scan.hits
+        if (hit.where, hit.row) != (ENTRIES, str(STEPS)) and hit.where != "verify"
+    ]
+    if elsewhere:
+        pytest.fail(
+            "the search found a hit elsewhere: "
+            + "; ".join(hit.label for hit in elsewhere),
+            pytrace=False,
+        )
+
+
+@pytest.mark.db
+def test_tc34_search_reads_a_table_added_to_the_schema(
+    pg_tracechain: TracechainDsns,
+    pg_admin: PgConnection,
+    writer_journal: Journal,
+    run_verify: RunVerify,
+    leak_needles: NeedlesFactory,
+    leak_scan: LeakScan,
+) -> None:
+    # No seq column: the table is read in ctid order.
+    needles = prompt_needles(leak_needles)
+    _, _, completed, _ = run_agent_and_verify(
+        writer_journal, needles, run_verify, pg_tracechain.reader
+    )
+    try:
+        pg_admin.execute("CREATE TABLE tracechain.extra (note text)")
+        pg_admin.execute(
+            "INSERT INTO tracechain.extra (note) VALUES (%s)", ("camille.nerval",)
+        )
+        scan = leak_scan(pg_admin, needles, completed)
+    finally:
+        pg_admin.execute("DROP TABLE IF EXISTS tracechain.extra")
+    if scan.columns.get("extra") != ("note",):
+        pytest.fail("the search did not read the added table", pytrace=False)
+    found = {(hit.where, hit.column, hit.kind, hit.length) for hit in scan.hits}
+    if ("tracechain.extra", "note", "fragment", 14) not in found:
+        pytest.fail("the search missed the leak in the added table", pytrace=False)
+
+
+@pytest.mark.db
+def test_tc34_search_fails_on_a_table_outside_the_schema(
+    pg_tracechain: TracechainDsns,
+    pg_admin: PgConnection,
+    writer_journal: Journal,
+    run_verify: RunVerify,
+    leak_needles: NeedlesFactory,
+    leak_scan: LeakScan,
+) -> None:
+    needles = prompt_needles(leak_needles)
+    _, _, completed, _ = run_agent_and_verify(
+        writer_journal, needles, run_verify, pg_tracechain.reader
+    )
+    refused = False
+    try:
+        pg_admin.execute("CREATE TABLE public.tracechain_stray (note text)")
+        try:
+            leak_scan(pg_admin, needles, completed)
+        except pytest.fail.Exception:
+            refused = True
+    finally:
+        pg_admin.execute("DROP TABLE IF EXISTS public.tracechain_stray")
+    if not refused:
+        pytest.fail("the search accepted a table outside the schema", pytrace=False)
