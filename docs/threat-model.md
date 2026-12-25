@@ -51,7 +51,7 @@ Trust boundaries: the caller of `Journal.append` (an agent or an application, po
 | Send invalid fields through `Journal.append` | Not needed: refused before any connection, nothing written (TC-03 to TC-06, TC-11, TC-26) | - |
 | UPDATE, DELETE or TRUNCATE a row | Not needed: refused by the triggers and the grants (TC-09) | - |
 | Append well-formed but false entries, through `Journal` or by a direct INSERT with hashes it computes itself | - | Not detected: entries are not authenticated, there is no signature in V1 (D58, D63). Any writer member can record an action that never happened, or under another `actor` |
-| INSERT directly, without the library: an action outside the list, a free text in `attrs`, any value, with a consistent chain | - | Not detected: `verify` checks the four points of B7 only, not the field rules of format 1 (B1, B3, B4) on each row (s04 review V6; in `docs/deferred.md`) |
+| INSERT directly, without the library: an action outside the list, a free text in `attrs`, any value, with a consistent chain | - | Not detected: `verify` checks the four points of B7 only, not the field rules of format 1 (B1, B3, B4) on each row (s04 review V6, D110; in `docs/deferred.md`) |
 | Insert a row whose `seq`, `prev_hash` or `entry_hash` does not continue the chain | By the chain check of B7, as `SEQ_GAP`, `BROKEN_LINK` or `HASH_MISMATCH` (the rules of TC-13 to TC-16; no dedicated test for a row inserted by the writer). A row at `seq` 2^53 - 1 or with a malformed `entry_hash` also makes every later append fail at step `build`: a noisy denial of service | - |
 | Stop writing, or not record some actions | - | Not detected: there is no failure mode (stop or local queueing) in V1 (D35). The log proves nothing about actions that were never appended |
 | Take the advisory lock and hold it | - | Not detected: appends wait, then fail with `JournalError` at step `lock`. Denial of service, not tampering. Any role that can connect to the database can take the same lock (fixed key, one journal per database, D105) |
@@ -83,7 +83,7 @@ The triggers refuse UPDATE, DELETE and TRUNCATE for every role, superuser and ow
 
 | Can do | Detected by `verify` | Not detected |
 | --- | --- | --- |
-| Without TLS, answer the queries of `verify` in place of the server | - | Not detected: `verify` trusts the server (s04 review V5) and can print `OK` for a log it never read. Use `sslmode=verify-full` and `channel_binding=require` |
+| Without TLS, answer the queries of `verify` in place of the server | - | Not detected: `verify` trusts the server (s04 review V5) and can print an ok result (`{"result":"ok",...}`, exit 0) for a log it never read. Use `sslmode=verify-full` and `channel_binding=require`: in V1 this TLS setting is documented, not enforced by `verify` (D110) |
 | Without TLS, read the appends, or change them in flight | A change that breaks the chain is caught at the next `verify` (the rules of TC-13 to TC-16; no dedicated test for a change in transit) | Not detected: an append changed with consistent hashes is a false entry, as in A1 |
 | Stop answering in the middle of an append | - | The append can block: `Journal` sets only `connect_timeout` and `lock_timeout`, no TCP keepalive and no `tcp_user_timeout` by default. The caller can set `keepalives` and `tcp_user_timeout` in the conninfo. `verify` sets keepalives, `tcp_user_timeout` and a `statement_timeout` itself |
 

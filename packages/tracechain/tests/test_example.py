@@ -4,12 +4,16 @@ TC-21 runs both scripts as separate processes against the real PostgreSQL, as a 
 of the README would. The refusals run the scripts too; the database name check and the
 last-resort handler are tested in-process on ``_demo`` (``examples`` is on the pytest
 ``pythonpath``). The password of every DSN used must never appear in stdout or stderr.
-All values are fictional.
+The lines of ``tracechain verify`` are JSON objects (D109), passed through unchanged by
+the scripts: each is parsed and compared whole, keys and their order included, and its
+raw text is compared to the expected object written as ``_cli`` writes it. All values
+are fictional.
 """
 
 import contextlib
 import io
 import itertools
+import json
 import os
 import secrets
 import socket
@@ -136,6 +140,33 @@ def assert_refused(completed: Completed, step: str) -> str:
     return lines[0].removeprefix(f"ERROR {step}: ")
 
 
+def verify_line(fields: dict[str, object]) -> str:
+    """``fields`` as ``tracechain verify`` writes a line (D109), keys in order."""
+    return json.dumps(fields, ensure_ascii=True, separators=(",", ":"), sort_keys=False)
+
+
+def assert_verify_line(line: str, expected: dict[str, object]) -> None:
+    """``line`` is the JSON object ``expected``: same keys, same order, same values.
+
+    The raw text is compared too: it rules out another spacing, escaping, a duplicate
+    key or a boolean read as an integer, which ``json.loads`` would let through.
+    """
+    parsed = json.loads(line)
+    assert isinstance(parsed, dict)
+    assert list(parsed.items()) == list(expected.items())
+    assert line == verify_line(expected)
+
+
+def ok_fields(entries: int, last_entry_hash: object) -> dict[str, object]:
+    assert isinstance(last_entry_hash, str)
+    return {
+        "result": "ok",
+        "entries": entries,
+        "last_seq": entries,
+        "last_entry_hash": last_entry_hash,
+    }
+
+
 def read_rows(conn: PgConnection) -> list[dict[str, object]]:
     return [
         dict(zip(ROW_COLUMNS, row, strict=True))
@@ -205,7 +236,7 @@ def assert_tc21(
     dsn: str,
     extra_env: dict[str, str] | None = None,
 ) -> None:
-    """``fake_agent.py`` exits 0 with the OK line, then ``tamper.py`` exits 1, seq 4."""
+    """``fake_agent.py`` exits 0 with the ok line, then ``tamper.py`` exits 1, seq 4."""
     agent = run_script("fake_agent.py", dsn, extra_env)
     assert agent.returncode == 0, agent.stderr
     assert agent.stderr == ""
@@ -217,9 +248,8 @@ def assert_tc21(
         f"seq={index} action={action} status={'error' if index == 4 else 'ok'}"
         for index, action in enumerate(ACTIONS, start=1)
     ]
-    assert lines[5:] == [
-        f"OK entries=5 last_seq=5 last_entry_hash={rows[4]['entry_hash']}"
-    ]
+    assert len(lines) == 6
+    assert_verify_line(lines[5], ok_fields(5, rows[4]["entry_hash"]))
     hash_before = rows[3]["entry_hash"]
 
     tampered = run_script("tamper.py", dsn, extra_env)
@@ -231,10 +261,19 @@ def assert_tc21(
     assert row["entry_hash"] == hash_before
     expected = recomputed_hash(row)
     assert expected != hash_before
-    assert tampered.stdout.splitlines() == [
-        "tampered seq=4: status error -> ok",
-        f"ANOMALY type=HASH_MISMATCH seq=4 expected={expected} found={hash_before}",
-    ]
+    lines = tampered.stdout.splitlines()
+    assert len(lines) == 2
+    assert lines[0] == "tampered seq=4: status error -> ok"
+    assert_verify_line(
+        lines[1],
+        {
+            "result": "anomaly",
+            "type": "HASH_MISMATCH",
+            "seq": 4,
+            "expected": expected,
+            "found": hash_before,
+        },
+    )
     assert_triggers_always(pg_admin)
 
 
@@ -294,9 +333,10 @@ def test_fake_agent_twice_appends_a_second_trace(
         f"seq={index + 5} action={action} status={'error' if index == 4 else 'ok'}"
         for index, action in enumerate(ACTIONS, start=1)
     ]
-    assert second.stdout.splitlines()[5:] == [
-        f"OK entries=10 last_seq=10 last_entry_hash={rows[9]['entry_hash']}"
-    ]
+    assert len(second.stdout.splitlines()) == 6
+    assert_verify_line(
+        second.stdout.splitlines()[5], ok_fields(10, rows[9]["entry_hash"])
+    )
     assert chain_check() == 10
     assert_one_trace(rows[:5])
     assert_one_trace(rows[5:], first_seq=6)
@@ -634,6 +674,63 @@ def test_run_verify_failure_prints_neither_password_nor_dsn(
     assert len(seen) == 1
     assert seen[0][_demo._COMMAND_DSN_VARIABLE] == conninfo
     assert not [name for name in seen[0] if name.startswith("PG")]
+
+
+def test_run_verify_passes_a_verify_error_through_unchanged(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The real command, a closed port: its JSON error line reaches stderr as it is."""
+    canary = "canary" + secrets.token_hex(16)
+    conninfo = make_conninfo(
+        host="127.0.0.1",
+        port=str(closed_port()),
+        dbname=_demo.DATABASE,
+        user="tracechain_example_reader",
+        password=canary,
+    )
+    code = _demo.run_verify(conninfo)
+    captured = capsys.readouterr()
+    assert canary not in captured.out + captured.err, "the canary leaked"
+    assert code == 2
+    assert captured.out == ""
+    assert captured.err.endswith("\n")
+    lines = captured.err.splitlines()
+    assert len(lines) == 1
+    assert_verify_line(
+        lines[0], {"result": "error", "step": "connect", "reason": "OperationalError"}
+    )
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr"),
+    [
+        (0, '{"result":"ok","entries":0,"last_seq":null,"last_entry_hash":null}\n', ""),
+        (
+            1,
+            '{"result":"anomaly","type":"SEQ_GAP","seq":3,"expected":"3","found":"4"}\n',
+            "",
+        ),
+        (2, "", '{"result":"error","step":"read_chain","reason":"fictional"}\n'),
+        # Never reformatted: not even a line in another format.
+        (1, "ANOMALY type=SEQ_GAP seq=3\n", ""),
+    ],
+)
+def test_run_verify_writes_the_lines_of_verify_unchanged(
+    installed_command: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    returncode: int,
+    stdout: str,
+    stderr: str,
+) -> None:
+    _, conninfo = canary_conninfo()
+
+    def ended(command: list[str], **kwargs: object) -> Completed:
+        return subprocess.CompletedProcess(command, returncode, stdout, stderr)
+
+    monkeypatch.setattr(subprocess, "run", ended)
+    assert _demo.run_verify(conninfo) == returncode
+    assert capsys.readouterr() == (stdout, stderr)
 
 
 @pytest.mark.parametrize("returncode", [3, 120, -9])

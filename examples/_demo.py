@@ -6,9 +6,10 @@ missing variable, a connection failure, a session that is not a superuser or ano
 database stops the script with exit code 2 before anything is changed. ``tamper.py``
 forges a row, so it must never run on a journal that matters.
 
-Errors are one line on stderr, ``ERROR <step>: <reason>``, as ``tracechain verify``
-prints them. The reason never holds the connection string nor the driver text, which
-can repeat parts of it: only the exception type name is kept (rule 7).
+Errors of the scripts are one line on stderr, ``ERROR <step>: <reason>``. The reason
+never holds the connection string nor the driver text, which can repeat parts of it:
+only the exception type name is kept (rule 7). The lines of ``tracechain verify``, one
+JSON object each (D109), are passed through unchanged: never parsed nor reformatted.
 
 Exit codes of the scripts: the exit code of ``tracechain verify`` (0 valid, 1 anomaly),
 or 2 for an error of the script or of ``verify``.
@@ -294,6 +295,8 @@ def _command_path() -> Path:
 
 def run_verify(conninfo: str) -> int:
     """Run ``tracechain verify`` with ``conninfo``; print its lines, return its code.
+
+    Its stdout and stderr are written unchanged to the same streams of the script.
 
     The environment of the command holds only ``TRACECHAIN_DSN``, ``PATH`` and
     ``HOME``: no ``PG*`` variable reaches libpq; the TLS and authentication settings

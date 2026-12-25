@@ -43,7 +43,7 @@ Needs Docker, [uv](https://docs.astral.sh/uv/) and a shell, from the repository 
    uv run python examples/fake_agent.py
    ```
 
-   Expected output (the hash differs on every run):
+   Expected output (the hash differs on every run). The `seq=` lines are printed by the script; the last line is the output of `tracechain verify`, passed through unchanged (one JSON object, see [`tracechain verify`](#tracechain-verify)):
 
    ```text
    seq=1 action=request.received status=ok
@@ -51,7 +51,7 @@ Needs Docker, [uv](https://docs.astral.sh/uv/) and a shell, from the repository 
    seq=3 action=tool.allowed status=ok
    seq=4 action=tool.executed status=error
    seq=5 action=response.sent status=ok
-   OK entries=5 last_seq=5 last_entry_hash=sha256:<64 hexadecimal digits>
+   {"result":"ok","entries":5,"last_seq":5,"last_entry_hash":"sha256:<64 hexadecimal digits>"}
    ```
 
    Run again, it appends a second trace (`seq` 6 to 10): the log is append-only, nothing is reset.
@@ -66,10 +66,10 @@ Needs Docker, [uv](https://docs.astral.sh/uv/) and a shell, from the repository 
 
    ```text
    tampered seq=4: status error -> ok
-   ANOMALY type=HASH_MISMATCH seq=4 expected=sha256:<recomputed hash> found=sha256:<stored hash>
+   {"result":"anomaly","type":"HASH_MISMATCH","seq":4,"expected":"sha256:<recomputed hash>","found":"sha256:<stored hash>"}
    ```
 
-Exit codes of both scripts: the exit code of `tracechain verify` (0 valid, 1 anomaly), or 2 for an error of the script or of `verify`. To start again from an empty database: `docker compose -f deploy/docker-compose.yml down`, then `up -d postgres` (no named volume, see `deploy/docker-compose.yml`).
+Exit codes of both scripts: the exit code of `tracechain verify` (0 valid, 1 anomaly), or 2 for an error of the script or of `verify`. An error of the script itself is one line on stderr, `ERROR <step>: <reason>`; an error of `verify` is its JSON error object, passed through unchanged. To start again from an empty database: `docker compose -f deploy/docker-compose.yml down`, then `up -d postgres` (no named volume, see `deploy/docker-compose.yml`).
 
 ## Use tracechain in a project
 
@@ -160,22 +160,22 @@ uv run tracechain verify
 - Against an active network attacker, `verify` is only as good as the connection: use `sslmode=verify-full` and `channel_binding=require` (in the service or the string).
 - `verify` first checks the protections in the PostgreSQL catalogue (triggers present with their exact definition and enabled always, privileges of the writer and reader roles, trigger function, owners, row level security, rules, other triggers, memberships), then reads every entry in `seq` order and checks, for each one: known `format_version`, `seq` = previous + 1, `prev_hash` = previous `entry_hash`, recomputed `entry_hash` = stored one. It stops at the first anomaly.
 
-Output: one line, then the exit code.
+Output (D109): one line, one JSON object, then the exit code. Results `ok` and `anomaly` go to stdout, `error` to stderr; the exit codes are 0, 1 and 2 as below. The keys always come in the order shown; integers are JSON numbers, an absent value is `null`, everything else is text. The line is written by `json.dumps` with `ensure_ascii=True`: every character outside printable ASCII (control characters, non-ASCII) is written as an escape such as `\u001b`, and `"` and `\` are escaped, so the line is printable ASCII and a value can never be read as another key.
 
 | Result | Stream | Line | Exit code |
 | --- | --- | --- | --- |
-| Valid log | stdout | `OK entries=<n> last_seq=<seq> last_entry_hash=<hash>` | 0 |
-| Empty log | stdout | `OK entries=0` | 0 |
-| Anomaly | stdout | `ANOMALY type=<type> seq=<seq or -> expected=<e> found=<f>` | 1 |
-| Execution error | stderr | `ERROR <step>: <reason>` | 2 |
+| Valid log | stdout | `{"result":"ok","entries":<n>,"last_seq":<seq>,"last_entry_hash":"<hash>"}` | 0 |
+| Empty log | stdout | `{"result":"ok","entries":0,"last_seq":null,"last_entry_hash":null}` | 0 |
+| Anomaly | stdout | `{"result":"anomaly","type":"<type>","seq":<seq or null>,"expected":"<e>","found":"<f>"}` | 1 |
+| Execution error | stderr | `{"result":"error","step":"<step>","reason":"<reason>"}` | 2 |
 
-Anomaly types: `PROTECTION_MISSING`, `UNKNOWN_FORMAT`, `SEQ_GAP`, `BROKEN_LINK`, `HASH_MISMATCH`. Only integers, hashes and fixed descriptions are printed, never a field value. The `PROTECTION_MISSING` line is not strictly `key=value`: its `seq` is `-`, and `expected=` and `found=` hold spaces and commas, for example (one line):
+Anomaly types: `PROTECTION_MISSING`, `UNKNOWN_FORMAT`, `SEQ_GAP`, `BROKEN_LINK`, `HASH_MISMATCH`. Only integers, hashes and fixed descriptions are printed, never a field value. A `PROTECTION_MISSING` anomaly has `seq` `null`; its `expected` and `found` are text in JSON, a description of the protection that may hold spaces and commas, for example with the update trigger disabled (one line):
 
 ```text
-ANOMALY type=PROTECTION_MISSING seq=- expected=trigger tracechain_entries_no_update: tgtype 18, columns 0, WHEN no, internal no, arguments 0, function tracechain.tracechain_refuse_change(), mode A found=tgtype 18, columns 0, WHEN no, internal no, arguments 0, function tracechain.tracechain_refuse_change(), mode D
+{"result":"anomaly","type":"PROTECTION_MISSING","seq":null,"expected":"trigger tracechain_entries_no_update: tgtype 18, columns 0, WHEN no, internal no, arguments 0, function tracechain.tracechain_refuse_change(), mode A","found":"tgtype 18, columns 0, WHEN no, internal no, arguments 0, function tracechain.tracechain_refuse_change(), mode D"}
 ```
 
-To parse it, split on ` expected=` and ` found=`. Error steps: `arguments`, `environment`, `connect`, `configure`, `protections`, `role_check`, `read_chain`, `result`, `unexpected`. Exit code 0 means a valid log and nothing else: a usage error, a missing variable, an output that cannot be written or any unforeseen error exits 2. There is no `--help`.
+Read it with any JSON parser (in Python, `json.loads`). Error steps: `arguments`, `environment`, `connect`, `configure`, `protections`, `role_check`, `read_chain`, `result`, `unexpected`. Exit code 0 means a valid log and nothing else: a usage error, a missing variable, an output that cannot be written or any unforeseen error exits 2. There is no `--help`.
 
 The protection check holds at the time `verify` runs: a protection disabled then restored in between leaves no trace (altered values still break the chain). Run `verify` regularly and keep its output. See the [threat model](docs/threat-model.md) for everything V1 does and does not detect.
 

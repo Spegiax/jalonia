@@ -45,7 +45,7 @@ Nécessite Docker, [uv](https://docs.astral.sh/uv/) et un shell, depuis la racin
    uv run python examples/fake_agent.py
    ```
 
-   Sortie attendue (le hash diffère à chaque exécution) :
+   Sortie attendue (le hash diffère à chaque exécution). Les lignes `seq=` sont affichées par le script ; la dernière ligne est la sortie de `tracechain verify`, transmise telle quelle (un objet JSON, voir [`tracechain verify`](#tracechain-verify)) :
 
    ```text
    seq=1 action=request.received status=ok
@@ -53,7 +53,7 @@ Nécessite Docker, [uv](https://docs.astral.sh/uv/) et un shell, depuis la racin
    seq=3 action=tool.allowed status=ok
    seq=4 action=tool.executed status=error
    seq=5 action=response.sent status=ok
-   OK entries=5 last_seq=5 last_entry_hash=sha256:<64 hexadecimal digits>
+   {"result":"ok","entries":5,"last_seq":5,"last_entry_hash":"sha256:<64 hexadecimal digits>"}
    ```
 
    Relancé, il ajoute une deuxième trace (`seq` 6 à 10) : le journal est en ajout seul, rien n'est réinitialisé.
@@ -68,10 +68,10 @@ Nécessite Docker, [uv](https://docs.astral.sh/uv/) et un shell, depuis la racin
 
    ```text
    tampered seq=4: status error -> ok
-   ANOMALY type=HASH_MISMATCH seq=4 expected=sha256:<recomputed hash> found=sha256:<stored hash>
+   {"result":"anomaly","type":"HASH_MISMATCH","seq":4,"expected":"sha256:<recomputed hash>","found":"sha256:<stored hash>"}
    ```
 
-Codes de sortie des deux scripts : le code de sortie de `tracechain verify` (0 valide, 1 anomalie), ou 2 pour une erreur du script ou de `verify`. Pour repartir d'une base vide : `docker compose -f deploy/docker-compose.yml down`, puis `up -d postgres` (aucun volume nommé, voir `deploy/docker-compose.yml`).
+Codes de sortie des deux scripts : le code de sortie de `tracechain verify` (0 valide, 1 anomalie), ou 2 pour une erreur du script ou de `verify`. Une erreur du script lui-même est une ligne sur stderr, `ERROR <step>: <reason>` ; une erreur de `verify` est son objet JSON d'erreur, transmis tel quel. Pour repartir d'une base vide : `docker compose -f deploy/docker-compose.yml down`, puis `up -d postgres` (aucun volume nommé, voir `deploy/docker-compose.yml`).
 
 ## Utiliser tracechain dans un projet
 
@@ -162,22 +162,22 @@ uv run tracechain verify
 - Contre un attaquant actif sur le réseau, `verify` ne vaut que ce que vaut la connexion : utilisez `sslmode=verify-full` et `channel_binding=require` (dans le service ou dans la chaîne).
 - `verify` contrôle d'abord les protections dans le catalogue PostgreSQL (déclencheurs présents avec leur définition exacte et toujours actifs, privilèges des rôles d'écriture et de lecture, fonction du déclencheur, propriétaires, sécurité au niveau des lignes, règles, autres déclencheurs, appartenances aux rôles), puis lit chaque entrée dans l'ordre de `seq` et vérifie, pour chacune : `format_version` connu, `seq` = précédent + 1, `prev_hash` = `entry_hash` précédent, `entry_hash` recalculé = celui qui est stocké. Il s'arrête à la première anomalie.
 
-Sortie : une ligne, puis le code de sortie.
+Sortie (D109) : une ligne, un objet JSON, puis le code de sortie. Les résultats `ok` et `anomaly` vont sur stdout, `error` sur stderr ; les codes de sortie sont 0, 1 et 2 comme ci-dessous. Les clés viennent toujours dans l'ordre indiqué ; les entiers sont des nombres JSON, une valeur absente vaut `null`, tout le reste est du texte. La ligne est écrite par `json.dumps` avec `ensure_ascii=True` : tout caractère hors de l'ASCII imprimable (caractères de contrôle, non-ASCII) est écrit sous forme d'échappement comme `\u001b`, et `"` et `\` sont échappés : la ligne est en ASCII imprimable et une valeur ne peut jamais être lue comme une autre clé.
 
 | Résultat | Flux | Ligne | Code de sortie |
 | --- | --- | --- | --- |
-| Journal valide | stdout | `OK entries=<n> last_seq=<seq> last_entry_hash=<hash>` | 0 |
-| Journal vide | stdout | `OK entries=0` | 0 |
-| Anomalie | stdout | `ANOMALY type=<type> seq=<seq or -> expected=<e> found=<f>` | 1 |
-| Erreur d'exécution | stderr | `ERROR <step>: <reason>` | 2 |
+| Journal valide | stdout | `{"result":"ok","entries":<n>,"last_seq":<seq>,"last_entry_hash":"<hash>"}` | 0 |
+| Journal vide | stdout | `{"result":"ok","entries":0,"last_seq":null,"last_entry_hash":null}` | 0 |
+| Anomalie | stdout | `{"result":"anomaly","type":"<type>","seq":<seq or null>,"expected":"<e>","found":"<f>"}` | 1 |
+| Erreur d'exécution | stderr | `{"result":"error","step":"<step>","reason":"<reason>"}` | 2 |
 
-Types d'anomalie : `PROTECTION_MISSING`, `UNKNOWN_FORMAT`, `SEQ_GAP`, `BROKEN_LINK`, `HASH_MISMATCH`. Seuls des entiers, des hashs et des descriptions fixes sont affichés, jamais la valeur d'un champ. La ligne `PROTECTION_MISSING` n'est pas strictement au format `key=value` : son `seq` vaut `-`, et `expected=` et `found=` contiennent des espaces et des virgules, par exemple (une seule ligne) :
+Types d'anomalie : `PROTECTION_MISSING`, `UNKNOWN_FORMAT`, `SEQ_GAP`, `BROKEN_LINK`, `HASH_MISMATCH`. Seuls des entiers, des hashs et des descriptions fixes sont affichés, jamais la valeur d'un champ. Une anomalie `PROTECTION_MISSING` a un `seq` à `null` ; ses `expected` et `found` sont du texte en JSON, une description de la protection qui peut contenir des espaces et des virgules, par exemple avec le déclencheur de mise à jour désactivé (une seule ligne) :
 
 ```text
-ANOMALY type=PROTECTION_MISSING seq=- expected=trigger tracechain_entries_no_update: tgtype 18, columns 0, WHEN no, internal no, arguments 0, function tracechain.tracechain_refuse_change(), mode A found=tgtype 18, columns 0, WHEN no, internal no, arguments 0, function tracechain.tracechain_refuse_change(), mode D
+{"result":"anomaly","type":"PROTECTION_MISSING","seq":null,"expected":"trigger tracechain_entries_no_update: tgtype 18, columns 0, WHEN no, internal no, arguments 0, function tracechain.tracechain_refuse_change(), mode A","found":"tgtype 18, columns 0, WHEN no, internal no, arguments 0, function tracechain.tracechain_refuse_change(), mode D"}
 ```
 
-Pour l'analyser, découpez sur ` expected=` et ` found=`. Étapes d'erreur : `arguments`, `environment`, `connect`, `configure`, `protections`, `role_check`, `read_chain`, `result`, `unexpected`. Le code de sortie 0 signifie un journal valide et rien d'autre : une erreur d'usage, une variable absente, une sortie impossible à écrire ou toute erreur imprévue donne le code 2. Il n'y a pas de `--help`.
+Lisez-la avec n'importe quel analyseur JSON (en Python, `json.loads`). Étapes d'erreur : `arguments`, `environment`, `connect`, `configure`, `protections`, `role_check`, `read_chain`, `result`, `unexpected`. Le code de sortie 0 signifie un journal valide et rien d'autre : une erreur d'usage, une variable absente, une sortie impossible à écrire ou toute erreur imprévue donne le code 2. Il n'y a pas de `--help`.
 
 Le contrôle des protections vaut au moment où `verify` s'exécute : une protection désactivée puis rétablie entre-temps ne laisse aucune trace (les valeurs modifiées cassent tout de même la chaîne). Lancez `verify` régulièrement et conservez sa sortie. Voir le [modèle de menaces](threat-model.md) pour tout ce que la V1 détecte et ne détecte pas.
 

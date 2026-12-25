@@ -11,6 +11,7 @@ Task start (UTC): 2026-12-24T23:24:30Z. PR opened (UTC): 2026-12-25T00:09:19Z.
 | ST5 - French translation | Standard | Done | 9408dc3 |
 | Review fixes (code review B1, I1, I2, M4, M5; security review I1 to I3, M1 to M4) | Critical | Done | 921c6e0, edb5c45 |
 | Merge of the TC-32 CI fix of s04 (57b21a6) | - | Done | 9151491 |
+| Adaptation to the JSON output of `tracechain verify` (D109, merge 4f6f9c8): TC-21 and example tests, README, threat model | Critical | Done | - |
 
 ## Mutation checks
 
@@ -29,6 +30,7 @@ One line per mutation: subtask, mutation made by hand, test that failed.
 - Review fix, code I1: `_discard` replaced by `pass`: `test_closed_output_pipe_exits_2` (8 cases) failed; flush inside the guard removed: 4 cases failed; flush on `SystemExit` removed: `[fails-stdout]` failed.
 - Review fix, security M4: `KeyboardInterrupt` clause removed: `test_keyboard_interrupt_exits_2` and `test_closed_output_pipe_exits_2[interrupted-*]` failed.
 - Review fix, security M1: `VALID UNTIL` removed: `test_demo_logins_expire_within_one_hour` failed.
+- D109 adaptation: `assert_tc21` comparing the ok line of `verify` to the old `OK entries=5 last_seq=5 last_entry_hash=<h>` format: `test_tc21_fake_agent_then_tamper` failed.
 
 ## Reviews
 

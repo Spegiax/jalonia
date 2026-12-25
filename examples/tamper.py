@@ -15,7 +15,7 @@ changes the last ``tool.executed`` entry in error to ``status = 'ok'`` with no
 the triggers again. Without that restore, ``verify`` would report
 ``PROTECTION_MISSING`` instead of pointing to the row. Then it runs
 ``tracechain verify`` as a new demo reader login and exits with its exit code
-(1 expected, ``ANOMALY type=HASH_MISMATCH``).
+(1 expected, an anomaly line of type ``HASH_MISMATCH``).
 
 The script refuses any database other than ``tracechain_test``: it forges a row.
 """

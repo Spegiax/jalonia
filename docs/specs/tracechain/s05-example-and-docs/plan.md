@@ -44,6 +44,8 @@ docs/specs/README.md, progress.md, review.md        orchestration
 
 ## Design of the example (B8)
 
+Output of `verify` changed to one JSON object per line on 2026-12-25 by Victor's decision (D109, made in s04): the lines of `verify` quoted below in the old text form are now `{"result":"ok",...}`, `{"result":"anomaly",...}` and `{"result":"error",...}`; the scripts pass them through unchanged and their own lines stay text (review.md R15).
+
 ### Environment and refusals
 
 - One environment variable, `TRACECHAIN_EXAMPLE_DSN`: the connection string of a **superuser** on a **throwaway** database. The scripts need a superuser: the schema script needs one (D103), the demo login roles are created by it, and `tamper.py` disables the triggers, which only the owner or a superuser can do.
