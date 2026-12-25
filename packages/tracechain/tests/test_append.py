@@ -8,6 +8,7 @@ checked by the ``chain_check`` fixture, which recomputes every hash and link.
 import pickle
 import secrets
 import socket
+import subprocess
 import threading
 import time
 import traceback
@@ -36,6 +37,7 @@ from psycopg.types.json import Jsonb
 
 PgConnection = psycopg.Connection[tuple[object, ...]]
 ChainCheck = Callable[[], int]
+Completed = subprocess.CompletedProcess[str]
 
 
 class Dsn(Protocol):
@@ -53,6 +55,10 @@ class TracechainDsns(Protocol):
     def reader(self) -> Dsn: ...
     @property
     def writer_login(self) -> str: ...
+
+
+RunVerify = Callable[[Dsn | str | None], Completed]
+JsonLine = Callable[[str, dict[str, object] | None], dict[str, object]]
 
 
 pytestmark = pytest.mark.db
@@ -433,8 +439,11 @@ def test_journal_hides_its_conninfo(pg_tracechain: TracechainDsns) -> None:
 
 
 def test_tc30_clock_going_backwards(
+    pg_tracechain: TracechainDsns,
     writer_journal: Journal,
     chain_check: ChainCheck,
+    run_verify: RunVerify,
+    json_line: JsonLine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     moments: Iterator[datetime] = iter(
@@ -452,6 +461,20 @@ def test_tc30_clock_going_backwards(
     assert (second.seq, second.ts) == (2, "2026-12-24T11:59:00.000Z")
     assert second.prev_hash == first.entry_hash
     assert chain_check() == 2
+    # s04: the command, run as the reader, also finds the chain valid (R7: check_chain
+    # stays as the independent oracle).
+    completed = run_verify(pg_tracechain.reader)
+    json_line(
+        completed.stdout,
+        {
+            "result": "ok",
+            "entries": 2,
+            "last_seq": 2,
+            "last_entry_hash": second.entry_hash,
+        },
+    )
+    assert completed.stderr == ""
+    assert completed.returncode == 0
 
 
 # Tampering and extreme states of the database (D82).

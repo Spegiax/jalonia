@@ -5,6 +5,10 @@ description = "Tamper-evident action log for AI deployments (Jalonia, tracechain
 requires-python = "==3.14.*"
 dependencies = ["psycopg>=3.3.11"]
 
+[project.scripts]
+# The generated script passes the return value of main to sys.exit.
+tracechain = "jalonia.tracechain._cli:main"
+
 [build-system]
 requires = ["uv_build>=0.13.17,<0.14"]
 build-backend = "uv_build"

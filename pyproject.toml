@@ -38,15 +38,18 @@ select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "PT", "RUF"]
 strict = true
 python_version = "3.14"
 warn_unreachable = true
-mypy_path = "packages/tracechain/src"
+# examples: the two example scripts import their shared helpers, examples/_demo.py.
+mypy_path = "packages/tracechain/src,examples"
 explicit_package_bases = true
 
 [tool.pytest.ini_options]
 testpaths = ["packages", "tests"]
-pythonpath = ["scripts"]
+pythonpath = ["scripts", "examples"]
 # --import-mode=importlib: test folders have no __init__.py; keep test file names unique.
 # Never --showlocals or -l: they print variable values, which may hold secrets.
-addopts = "--strict-markers --strict-config -ra --import-mode=importlib"
+# --tb=short: the long style prints the arguments of every frame, such as a conninfo
+# holding the password of a test login.
+addopts = "--strict-markers --strict-config -ra --import-mode=importlib --tb=short"
 xfail_strict = true
 markers = [
     "slow: slow tests (concurrency, kills, restarts, 100,000 entries)",
