@@ -3,8 +3,12 @@
 Run from the repository root, against the throwaway database of
 ``deploy/docker-compose.yml``::
 
-    TRACECHAIN_EXAMPLE_DSN=<superuser connection string> \\
-        uv run python examples/fake_agent.py
+    export TRACECHAIN_EXAMPLE_DSN="host=127.0.0.1 port=5432 dbname=tracechain_test \\
+        user=postgres"
+    uv run python examples/fake_agent.py
+
+The password of the superuser stays out of the string and out of the shell history:
+it goes in ``~/.pgpass`` (mode ``0600``), as the README shows.
 
 The script applies the schema script (replayable), creates two demo login roles with
 random passwords (a writer and a reader), appends the 5 entries as the writer, then

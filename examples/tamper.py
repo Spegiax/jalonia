@@ -2,8 +2,12 @@
 
 Run from the repository root, after ``examples/fake_agent.py``::
 
-    TRACECHAIN_EXAMPLE_DSN=<superuser connection string> \\
-        uv run python examples/tamper.py
+    export TRACECHAIN_EXAMPLE_DSN="host=127.0.0.1 port=5432 dbname=tracechain_test \\
+        user=postgres"
+    uv run python examples/tamper.py
+
+The password of the superuser stays out of the string and out of the shell history:
+it goes in ``~/.pgpass`` (mode ``0600``), as the README shows.
 
 As superuser, in one transaction, the script disables the three protection triggers,
 changes the last ``tool.executed`` entry in error to ``status = 'ok'`` with no

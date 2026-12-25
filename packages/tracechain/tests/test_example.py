@@ -7,6 +7,7 @@ last-resort handler are tested in-process on ``_demo`` (``examples`` is on the p
 All values are fictional.
 """
 
+import contextlib
 import io
 import itertools
 import os
@@ -476,3 +477,396 @@ def test_unexpected_error_with_a_broken_stderr_still_exits_2(
     monkeypatch.setattr(_demo, "admin_connection", broken)
     monkeypatch.setattr(sys, "stderr", BrokenStream())
     assert fake_agent.main() == 2
+
+
+# The login string keeps the effective settings of the superuser session (I1).
+
+
+class FakeInfo:
+    """``conn.info`` of a session whose settings came from ``PG*`` or a service."""
+
+    def __init__(self, parameters: dict[str, str], hostaddr: str = "") -> None:
+        self.parameters = parameters
+        self.host = "db.example.test"
+        self.port = 5432
+        self.dbname = "tracechain_test"
+        self.hostaddr = hostaddr
+
+    def get_parameters(self) -> dict[str, str]:
+        return dict(self.parameters)
+
+
+class FakeInfoConnection:
+    def __init__(self, info: FakeInfo) -> None:
+        self.info = info
+
+
+@pytest.mark.parametrize("hostaddr", ["", "192.0.2.10"])
+def test_login_conninfo_keeps_tls_and_auth_settings(hostaddr: str) -> None:
+    canary = "canary" + secrets.token_hex(16)
+    info = FakeInfo(
+        {
+            "sslmode": "verify-full",
+            "channel_binding": "require",
+            "sslrootcert": "/fictional/root.crt",
+            "require_auth": "scram-sha-256",
+            "host": "other.example.test",
+            "hostaddr": "198.51.100.7",
+            "port": "6543",
+            "dbname": "postgres",
+            "user": "postgres",
+            "service": "fictional_service",
+            "servicefile": "/fictional/pg_service.conf",
+        },
+        hostaddr,
+    )
+    conninfo = _demo._login_conninfo(
+        FakeInfoConnection(info),  # type: ignore[arg-type]
+        "tracechain_example_reader",
+        canary,
+    )
+    parameters = conninfo_to_dict(conninfo)
+    expected: dict[str, object] = {
+        "sslmode": "verify-full",
+        "channel_binding": "require",
+        "sslrootcert": "/fictional/root.crt",
+        "require_auth": "scram-sha-256",
+        "host": "db.example.test",
+        "port": "5432",
+        "dbname": "tracechain_test",
+        "user": "tracechain_example_reader",
+        "password": canary,
+    }
+    if hostaddr:
+        expected["hostaddr"] = hostaddr
+    assert parameters == expected
+
+
+def test_login_conninfo_failure_prints_the_type_only(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    canary = "canary" + secrets.token_hex(16)
+
+    def broken(*args: object, **kwargs: object) -> str:
+        raise ValueError(f"password={canary}")
+
+    monkeypatch.setattr(_demo, "make_conninfo", broken)
+    with pytest.raises(SystemExit) as exit_info:
+        _demo._login_conninfo(
+            FakeInfoConnection(FakeInfo({})),  # type: ignore[arg-type]
+            "tracechain_example_reader",
+            canary,
+        )
+    assert_exit_2_without(exit_info, capsys, canary, "ERROR login: ValueError\n")
+
+
+# Error paths that hold a demo password: one line, exit 2, no secret (I3, M3).
+
+
+def assert_exit_2_without(
+    exit_info: pytest.ExceptionInfo[SystemExit],
+    capsys: pytest.CaptureFixture[str],
+    canary: str,
+    stderr: str,
+) -> None:
+    assert exit_info.value.code == 2
+    captured = capsys.readouterr()
+    assert canary not in captured.out + captured.err, "the canary leaked"
+    assert captured.out == ""
+    assert captured.err == stderr
+
+
+@pytest.fixture
+def installed_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A fictional ``tracechain`` next to a fictional interpreter; never run."""
+    command = tmp_path / "tracechain"
+    command.write_text("#!/bin/sh\nexit 0\n")
+    command.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
+    return command
+
+
+def canary_conninfo() -> tuple[str, str]:
+    canary = "canary" + secrets.token_hex(16)
+    conninfo = make_conninfo(
+        host="127.0.0.1",
+        dbname=_demo.DATABASE,
+        user="tracechain_example_reader",
+        password=canary,
+    )
+    return canary, conninfo
+
+
+@pytest.mark.parametrize(
+    ("raised", "reason"),
+    [
+        ("oserror", "OSError"),
+        (
+            "timeout",
+            f"tracechain verify ran longer than {_demo.VERIFY_TIMEOUT_SECONDS} s",
+        ),
+    ],
+)
+def test_run_verify_failure_prints_neither_password_nor_dsn(
+    installed_command: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    raised: str,
+    reason: str,
+) -> None:
+    canary, conninfo = canary_conninfo()
+    seen: list[dict[str, str]] = []
+
+    def broken(command: list[str], **kwargs: object) -> Completed:
+        environment = kwargs["env"]
+        assert isinstance(environment, dict)
+        seen.append(environment)
+        if raised == "oserror":
+            raise OSError(conninfo)
+        raise subprocess.TimeoutExpired(
+            command, _demo.VERIFY_TIMEOUT_SECONDS, output=conninfo, stderr=conninfo
+        )
+
+    monkeypatch.setattr(subprocess, "run", broken)
+    with pytest.raises(SystemExit) as exit_info:
+        _demo.run_verify(conninfo)
+    assert_exit_2_without(exit_info, capsys, canary, f"ERROR verify: {reason}\n")
+    assert len(seen) == 1
+    assert seen[0][_demo._COMMAND_DSN_VARIABLE] == conninfo
+    assert not [name for name in seen[0] if name.startswith("PG")]
+
+
+@pytest.mark.parametrize("returncode", [3, 120, -9])
+def test_run_verify_refuses_an_unexpected_exit_code(
+    installed_command: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    returncode: int,
+) -> None:
+    canary, conninfo = canary_conninfo()
+
+    def ended(command: list[str], **kwargs: object) -> Completed:
+        return subprocess.CompletedProcess(command, returncode, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", ended)
+    with pytest.raises(SystemExit) as exit_info:
+        _demo.run_verify(conninfo)
+    assert_exit_2_without(
+        exit_info,
+        capsys,
+        canary,
+        "ERROR verify: tracechain verify ended with an unexpected exit code\n",
+    )
+
+
+@pytest.mark.parametrize("state", ["missing", "not_executable"])
+def test_run_verify_refuses_a_missing_command(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    state: str,
+) -> None:
+    canary, conninfo = canary_conninfo()
+    if state == "not_executable":
+        (tmp_path / "tracechain").write_text("#!/bin/sh\nexit 0\n")
+        (tmp_path / "tracechain").chmod(0o644)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
+
+    def never(*args: object, **kwargs: object) -> Completed:
+        pytest.fail("subprocess.run must not be called", pytrace=False)
+
+    monkeypatch.setattr(subprocess, "run", never)
+    with pytest.raises(SystemExit) as exit_info:
+        _demo.run_verify(conninfo)
+    assert_exit_2_without(
+        exit_info,
+        capsys,
+        canary,
+        "ERROR verify: the tracechain command is not installed (run uv sync)\n",
+    )
+
+
+class StubPgConn:
+    def __init__(self, broken: str | None) -> None:
+        self.broken = broken
+
+    def encrypt_password(self, password: bytes, user: bytes, algorithm: bytes) -> bytes:
+        if self.broken is not None:
+            raise RuntimeError(self.broken)
+        return b"SCRAM-SHA-256$4096:ZmljdGlvbmFs$ZmljdGlvbmFs:ZmljdGlvbmFs"
+
+
+class StubAdminConnection:
+    """Answers the statements of ``recreate_login`` without a server."""
+
+    def __init__(
+        self, valid_until: tuple[object, ...] | None, broken: str | None = None
+    ) -> None:
+        self.pgconn = StubPgConn(broken)
+        self.info = FakeInfo({})
+        self.valid_until = valid_until
+        self.statements: list[object] = []
+
+    def transaction(self) -> contextlib.AbstractContextManager[None]:
+        return contextlib.nullcontext()
+
+    def execute(self, query: object, params: object = None) -> StubCursor:
+        self.statements.append(query)
+        if query == _demo._VALID_UNTIL_QUERY:
+            return StubCursor(self.valid_until)
+        return StubCursor(None)
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("make_conninfo", "ValueError"),
+        ("encrypt_password", "RuntimeError"),
+        ("no_expiry", "_NoExpiry"),
+        ("expiry_not_text", "_NoExpiry"),
+    ],
+)
+def test_recreate_login_failure_prints_no_password(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+    reason: str,
+) -> None:
+    canary = "canary" + secrets.token_hex(16)
+    monkeypatch.setattr(secrets, "token_urlsafe", lambda nbytes: canary)
+    valid_until: tuple[object, ...] | None = ("2026-12-25 01:00:00+00",)
+    if case == "no_expiry":
+        valid_until = None
+    if case == "expiry_not_text":
+        valid_until = (None,)
+    conn = StubAdminConnection(
+        valid_until, canary if case == "encrypt_password" else None
+    )
+
+    def broken(*args: object, **kwargs: object) -> str:
+        raise ValueError(f"password={canary}")
+
+    if case == "make_conninfo":
+        monkeypatch.setattr(_demo, "make_conninfo", broken)
+    with pytest.raises(SystemExit) as exit_info:
+        _demo.recreate_login(
+            conn,  # type: ignore[arg-type]
+            _demo.READER_LOGIN,
+            "tracechain_reader",
+        )
+    assert_exit_2_without(exit_info, capsys, canary, f"ERROR login: {reason}\n")
+
+
+# The last resort: interruption, SystemExit, broken streams (I1 code, M4).
+
+
+def test_keyboard_interrupt_exits_2(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def interrupted() -> object:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(_demo, "admin_connection", interrupted)
+    try:
+        code = tamper_script.main()
+    except KeyboardInterrupt:
+        # Not left to propagate: it would stop the whole pytest session.
+        pytest.fail("KeyboardInterrupt escaped the last resort", pytrace=False)
+    assert code == 2
+    assert capsys.readouterr() == ("", "ERROR interrupted: KeyboardInterrupt\n")
+
+
+def test_guarded_does_not_catch_system_exit(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def refused() -> int:
+        _demo.fail("check", "fictional refusal")
+
+    with pytest.raises(SystemExit) as exit_info:
+        _demo.guarded(refused)
+    assert exit_info.value.code == 2
+    assert capsys.readouterr() == ("", "ERROR check: fictional refusal\n")
+
+
+GUARDED_RUNS = {
+    "returns_0": "print('seq=1'); return 0",
+    "returns_1": "print('seq=1'); return 1",
+    "fails": "print('seq=1'); _demo.fail('verify', 'fictional')",
+    "raises": "print('seq=1'); raise RuntimeError('fictional')",
+    "interrupted": "print('seq=1'); raise KeyboardInterrupt",
+}
+
+
+@pytest.mark.parametrize("closed", ["stdout", "stdout_and_stderr"])
+@pytest.mark.parametrize("body", sorted(GUARDED_RUNS))
+def test_closed_output_pipe_exits_2(closed: str, body: str) -> None:
+    """A real process whose stdout pipe has no reader: exit 2, never 0, 1 or 120."""
+    program = "\n".join(
+        [
+            "import sys",
+            f"sys.path.insert(0, {str(EXAMPLES)!r})",
+            "import _demo",
+            "def run():",
+            f"    {GUARDED_RUNS[body]}",
+            "sys.exit(_demo.guarded(run))",
+        ]
+    )
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    stderr_read, stderr_write = os.pipe()
+    if closed == "stdout_and_stderr":
+        os.close(stderr_read)
+    try:
+        # S603: the interpreter of the test run with a fixed program.
+        process = subprocess.Popen(  # noqa: S603
+            [sys.executable, "-c", program],
+            stdin=subprocess.DEVNULL,
+            stdout=write_end,
+            stderr=stderr_write,
+            env={
+                name: os.environ[name]
+                for name in ("PATH", "HOME")
+                if name in os.environ
+            },
+        )
+    finally:
+        os.close(write_end)
+        os.close(stderr_write)
+    try:
+        code = process.wait(timeout=SCRIPT_TIMEOUT_SECONDS)
+    finally:
+        if closed == "stdout":
+            with os.fdopen(stderr_read) as stream:
+                stderr = stream.read()
+    assert code == 2
+    if closed == "stdout":
+        assert "Traceback" not in stderr
+        assert stderr.count("\n") == 1
+        assert stderr.startswith("ERROR ")
+
+
+# The demo logins expire one hour after creation, by the clock of the server (M1).
+
+
+def login_expiries(conn: PgConnection) -> list[tuple[str, bool]]:
+    rows = conn.execute(
+        "SELECT rolname, rolvaliduntil > now()"
+        " AND rolvaliduntil <= now() + interval '1 hour'"
+        " FROM pg_catalog.pg_roles"
+        " WHERE starts_with(rolname, 'tracechain_example_') ORDER BY rolname"
+    ).fetchall()
+    return [(str(name), bool(valid)) for name, valid in rows]
+
+
+@pytest.mark.db
+def test_demo_logins_expire_within_one_hour(
+    pg_dsn: Dsn, pg_admin: PgConnection
+) -> None:
+    dsn = pg_dsn.reveal()
+    agent = run_script("fake_agent.py", dsn)
+    assert agent.returncode == 0, agent.stderr
+    expected = [(_demo.READER_LOGIN, True), (_demo.WRITER_LOGIN, True)]
+    assert login_expiries(pg_admin) == expected
+    tampered = run_script("tamper.py", dsn)
+    assert tampered.returncode == 1, tampered.stderr
+    assert login_expiries(pg_admin) == expected

@@ -61,8 +61,18 @@ VERIFY_TIMEOUT_SECONDS = 120
 EXIT_ERROR = 2
 _VERIFY_EXIT_CODES = frozenset({0, 1, 2})
 _COMMAND_DSN_VARIABLE = "TRACECHAIN_DSN"
+# Set from the session for the login string, never copied from get_parameters().
+_REPLACED_PARAMETERS = ("host", "hostaddr", "port", "dbname", "user", "password")
+_EXPANDED_PARAMETERS = ("service", "servicefile")
+# Demo logins stop working one hour after creation, by the clock of the server. The
+# text form is parsed back by the same session, so DateStyle and TimeZone match.
+_VALID_UNTIL_QUERY = "SELECT (pg_catalog.now() + interval '1 hour')::text"
 
 AdminConnection = psycopg.Connection[tuple[object, ...]]
+
+
+class _NoExpiry(Exception):
+    """The server gave no expiry time for a demo login: the transaction rolls back."""
 
 
 def fail(step: str, reason: str) -> NoReturn:
@@ -71,27 +81,71 @@ def fail(step: str, reason: str) -> NoReturn:
     raise SystemExit(EXIT_ERROR)
 
 
+def _discard(stream: object) -> None:
+    """Point the file descriptor of ``stream`` to ``os.devnull``, if it has one.
+
+    After a failed write or flush, what is left in the buffer of the stream would be
+    flushed again when the interpreter exits, fail again, and turn the exit code into
+    120. Writing it to ``os.devnull`` instead lets the exit code stay 2 (as ``_cli``).
+    """
+    with contextlib.suppress(Exception):
+        fileno = getattr(stream, "fileno", None)
+        if callable(fileno):
+            descriptor = fileno()
+            if type(descriptor) is int:
+                null = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    os.dup2(null, descriptor)
+                finally:
+                    os.close(null)
+
+
+def _flush_or_discard(stream: object) -> None:
+    """Flush ``stream``; on failure, discard what is left in its buffer."""
+    try:
+        flush = getattr(stream, "flush", None)
+        if callable(flush):
+            flush()
+    except Exception:
+        _discard(stream)
+
+
 def guarded(run: Callable[[], int]) -> int:
     """Run ``run`` and return its exit code; any unforeseen exception exits 2.
 
     Last resort (rule 3): a traceback could show a connection string or a demo
     password, and its exit code 1 would read as an anomaly. Only the exception type
-    name is printed. Both streams are flushed before the code is returned; a failed
-    write or flush exits 2, and a failure to print the error is swallowed.
+    name is printed. ``KeyboardInterrupt`` prints ``ERROR interrupted:
+    KeyboardInterrupt`` and exits 2 too (the transaction of ``tamper.py`` is rolled
+    back when its session closes). ``SystemExit`` (from ``fail``) is not caught; its
+    code is kept. Both streams are flushed inside the guard: a failed write or flush
+    exits 2, never 120, and a failure to print the error is swallowed.
     """
-    unexpected = "Exception"
+    if sys.stdout is None or sys.stderr is None:
+        return EXIT_ERROR
+    step = "unexpected"
+    reason = "Exception"
     try:
         code = run()
         sys.stdout.flush()
         sys.stderr.flush()
         return code
+    except SystemExit:
+        # Not caught: flushed here so that a broken stream cannot turn it into 120.
+        _flush_or_discard(sys.stdout)
+        _flush_or_discard(sys.stderr)
+        raise
+    except KeyboardInterrupt:
+        step, reason = "interrupted", "KeyboardInterrupt"
     except Exception as error:
-        unexpected = type(error).__name__
-    with contextlib.suppress(Exception):
-        sys.stdout.flush()
-    with contextlib.suppress(Exception):
-        print(f"ERROR unexpected: {unexpected}", file=sys.stderr)
+        reason = type(error).__name__
+    # A stdout that still cannot be flushed holds a line that did not reach it.
+    _flush_or_discard(sys.stdout)
+    try:
+        print(f"ERROR {step}: {reason}", file=sys.stderr)
         sys.stderr.flush()
+    except Exception:
+        _discard(sys.stderr)
     return EXIT_ERROR
 
 
@@ -156,24 +210,33 @@ def admin_connection() -> AdminConnection:
 
 
 def _login_conninfo(conn: AdminConnection, user: str, password: str) -> str:
-    """The example DSN with the parameters this connection really used.
+    """A login string with every effective setting of this connection, but its login.
 
-    libpq also reads ``PG*`` variables: the host, address, port and database the
-    superuser session used are written over the original string, so the login reaches
-    the database the script wrote, whatever the environment of ``verify``.
+    libpq also reads ``PG*`` variables and service files, which the ``verify`` process
+    never gets. The string is built from ``conn.info.get_parameters()``: every
+    parameter set to a non-default value, wherever it came from (string, ``PG*``,
+    service file), so TLS and authentication settings (``sslmode``, ``sslrootcert``,
+    ``channel_binding``, ``require_auth``...) are kept; the password of the superuser
+    is never returned. Host, address, port and database are the ones the session
+    really used, user and password are those of the login. ``service`` and
+    ``servicefile`` are left out: their values are already expanded in the other
+    parameters, and a service file the ``verify`` process cannot read would fail it.
     """
-    info = conn.info
-    effective: dict[str, str] = {
-        "host": info.host,
-        "port": str(info.port),
-        "dbname": info.dbname,
-    }
-    hostaddr = info.hostaddr
-    if hostaddr:
-        effective["hostaddr"] = hostaddr
     failure: str | None = None
     try:
-        return make_conninfo(_example_dsn(), **effective, user=user, password=password)
+        info = conn.info
+        parameters = dict(info.get_parameters())
+        for name in (*_REPLACED_PARAMETERS, *_EXPANDED_PARAMETERS):
+            parameters.pop(name, None)
+        parameters["host"] = info.host
+        parameters["port"] = str(info.port)
+        parameters["dbname"] = info.dbname
+        hostaddr = info.hostaddr
+        if hostaddr:
+            parameters["hostaddr"] = hostaddr
+        parameters["user"] = user
+        parameters["password"] = password
+        return make_conninfo("", **parameters)
     except Exception as error:
         failure = type(error).__name__
     fail("login", failure or "connection string not built")
@@ -184,7 +247,8 @@ def recreate_login(conn: AdminConnection, name: str, member_of: str) -> str:
 
     The new password is random and lives in the memory of the script only. Only the
     SCRAM verifier, computed by libpq, is sent: the password is never in a statement,
-    the server log or ``pg_stat_activity``.
+    the server log or ``pg_stat_activity``. The role is ``VALID UNTIL`` one hour after
+    its creation, by the clock of the server: a forgotten demo login stops working.
     """
     password = secrets.token_urlsafe(32)
     role = sql.Identifier(name)
@@ -200,10 +264,16 @@ def recreate_login(conn: AdminConnection, name: str, member_of: str) -> str:
             if exists is not None:
                 conn.execute(sql.SQL("DROP OWNED BY {}").format(role))
                 conn.execute(sql.SQL("DROP ROLE {}").format(role))
+            valid_until = conn.execute(_VALID_UNTIL_QUERY).fetchone()
+            if valid_until is None or not isinstance(valid_until[0], str):
+                raise _NoExpiry
             conn.execute(
-                sql.SQL("CREATE ROLE {} LOGIN PASSWORD {} IN ROLE {}").format(
+                sql.SQL(
+                    "CREATE ROLE {} LOGIN PASSWORD {} VALID UNTIL {} IN ROLE {}"
+                ).format(
                     role,
                     sql.Literal(verifier.decode("ascii")),
+                    sql.Literal(valid_until[0]),
                     sql.Identifier(member_of),
                 )
             )
@@ -226,9 +296,10 @@ def run_verify(conninfo: str) -> int:
     """Run ``tracechain verify`` with ``conninfo``; print its lines, return its code.
 
     The environment of the command holds only ``TRACECHAIN_DSN``, ``PATH`` and
-    ``HOME``: no ``PG*`` variable reaches libpq. The DSN goes through the environment,
-    never the command line (D106). Past 120 s, or with an exit code that is not 0, 1
-    or 2, the script exits 2.
+    ``HOME``: no ``PG*`` variable reaches libpq; the TLS and authentication settings
+    of the superuser session are in ``conninfo`` (``_login_conninfo``). The DSN goes
+    through the environment, never the command line (D106). Past 120 s, or with an
+    exit code that is not 0, 1 or 2, the script exits 2.
     """
     command = _command_path()
     environment = {
