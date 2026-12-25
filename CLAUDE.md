@@ -6,7 +6,7 @@ Victor validates every plan and merges every PR. When in doubt, stop and ask Vic
 
 ## Current phase
 
-tracechain V1 only (D56, D58). Contract: `docs/specs/tracechain/contract-v1.md`, split into five specs `s01` to `s05` in the same folder. Status of every spec: `docs/specs/README.md`. Every other idea goes to `docs/deferred.md`, with no design work until V1 is released.
+tracechain V1 only (D56, D58). Contract: `docs/specs/tracechain/contract-v1.md`, split into six specs `s01` to `s06` in the same folder. Status of every spec: `docs/specs/README.md`. Every other idea goes to `docs/deferred.md`, with no design work until V1 is released.
 
 ## Non-negotiable rules
 
