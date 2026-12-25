@@ -78,10 +78,15 @@ Left out of s04, added to `docs/deferred.md`: structure of the table (columns, t
 
 ### Output and exit codes
 
-- Valid: `OK entries=<n> last_seq=<seq> last_entry_hash=<hash>` on stdout, exit 0; empty log: `OK entries=0`, exit 0.
-- Anomaly: `ANOMALY type=<type> seq=<seq or -> expected=<...> found=<...>` on stdout, exit 1.
-- Execution error (missing variable, connection, privileges, role check, timeout, unexpected driver error): `ERROR <step>: <reason>` on stderr, exit 2. Like `JournalError`, the message names the step and the exception type, never the connection string or the driver text, and is printed after the `except` block. Usage errors of `argparse` also exit 2.
-- Any exception not foreseen exits 2, never 0 (rule 3): `main` catches `Exception` last and maps it to 2 with its type only.
+Changed on 2026-12-25 by Victor's decision (review.md V7; D109).
+
+- One line per run, on one stream: one JSON object, then a newline. It is written by `json.dumps(obj, ensure_ascii=True, separators=(",", ":"), sort_keys=False)` with the keys in the fixed order below. Integers are JSON numbers, absent values `null`, everything else text.
+- Valid: `{"result":"ok","entries":N,"last_seq":S,"last_entry_hash":"sha256:..."}` on stdout, exit 0; empty log: `{"result":"ok","entries":0,"last_seq":null,"last_entry_hash":null}`, exit 0.
+- Anomaly: `{"result":"anomaly","type":"...","seq":S or null,"expected":"...","found":"..."}` on stdout, exit 1.
+- Execution error (missing variable, connection, privileges, role check, timeout, unexpected driver error): `{"result":"error","step":"...","reason":"..."}` on stderr, exit 2. Like `JournalError`, the reason names the exception type or a fixed text, never the connection string or the driver text, and is printed after the `except` block. A usage error is the same object with step `arguments` and the fixed reason `usage: tracechain verify`, never the arguments, exit 2.
+- Any exception not foreseen exits 2, never 0 (rule 3): `main` catches `Exception` last and maps it to 2 with its type only (step `unexpected`). A result whose fields do not have the types above (a `Valid` not self-consistent, an `Anomaly` whose `seq` is a boolean or text, an error whose reason is not text) is never printed: exit 2, step `result`.
+- Escaping: `ensure_ascii=True` writes every character outside printable ASCII (control characters, DEL, non-ASCII) as a `\uXXXX` or `\n` style escape, and escapes `"` and `\`. It replaces the reduction to printable ASCII of the line (R23) and is stronger: the bytes written are printable ASCII as before, and an escape can no longer be confused with text that looks like one, nor a value with another key. The filtering of `_verify.py` is kept (found hashes only in the hash form, catalogue names escaped, R12).
+- A failed write or flush, or a closed or missing stream, exits 2 (R23, R30), unchanged.
 
 ## Subtasks
 
@@ -172,10 +177,10 @@ Proposed: yes (Q-4). Why: the protection check is the trust boundary of D88, the
 ## Notes for s05 (no action in s04)
 
 - Threat model (TC-23), from the s04 security review: the protection check holds at the time it runs ("disable, tamper, re-enable" leaves no trace); `ALTER TABLE ... ALTER COLUMN TYPE ... USING` rewrites rows without firing the UPDATE trigger (D102 wording); a privilege given to `PUBLIC` that adds nothing to the writer or the reader (`GRANT SELECT TO PUBLIC`) is not reported (confidentiality); a superuser can rename the schema after the snapshot and present another table (class B9); `verify` does not check the B1, B3, B4 rules (review.md V6).
-- README: recommend `sslmode=verify-full` and `channel_binding=require` for `verify` (review.md V5); the `PROTECTION_MISSING` line format (V7).
+- README: recommend `sslmode=verify-full` and `channel_binding=require` for `verify` (review.md V5).
 
 - `examples/tamper.py` can reuse the bypass-and-restore order of the `tamper` fixture; without the restore, `verify` reports `PROTECTION_MISSING` instead of pointing to the row.
-- README: document `TRACECHAIN_DSN`, the output lines and the exit codes.
+- README: document `TRACECHAIN_DSN`, the JSON output (one object per line, keys in a fixed order, stdout for `ok` and `anomaly`, stderr for `error`; review.md R5, V7, D109) and the exit codes.
 
 ## Plan review
 

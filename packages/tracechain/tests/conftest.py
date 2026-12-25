@@ -7,6 +7,7 @@ error and its text. ``pg_dsn`` hands out a ``RedactedDsn``, never the raw string
 because pytest prints the arguments of any failing test or fixture.
 """
 
+import json
 import os
 import secrets
 import subprocess
@@ -462,6 +463,71 @@ def run_verify() -> RunVerify:
             )
 
     return run
+
+
+# Output of the command (review.md R5, V7): one JSON object on one line.
+JsonLine = Callable[[str, dict[str, object] | None], dict[str, object]]
+_JSON_LINE_SEPARATORS = (",", ":")
+
+
+class _Pairs(list[tuple[str, object]]):
+    """The members of a JSON object in their order, duplicates kept."""
+
+
+def _reject_constant(name: str) -> NoReturn:
+    pytest.fail(f"the output holds the JSON constant {name}", pytrace=False)
+
+
+def json_line_of(text: str, expected: dict[str, object] | None) -> dict[str, object]:
+    """The JSON object of a command output; fails unless it has the V1 form.
+
+    ``text`` must be exactly one line ending with a newline, printable ASCII only (so
+    no raw control or non-ASCII character), holding one JSON object written in the
+    compact form (no space between tokens), with distinct keys and values that are
+    text, integers (never booleans) or ``null``. With ``expected``, the keys must come
+    in its order and every value must be equal and of the same type (``1`` and
+    ``True`` differ). Format failures use fixed messages: the output is not repeated.
+    """
+    if type(text) is not str:
+        pytest.fail("the output is not text", pytrace=False)
+    if not text.endswith("\n") or text.count("\n") != 1:
+        pytest.fail("the output is not exactly one line", pytrace=False)
+    line = text.removesuffix("\n")
+    if any(not " " <= char <= "~" for char in line):
+        pytest.fail("the output holds a non-printable ASCII character", pytrace=False)
+    value: object = None
+    try:
+        value = json.loads(
+            line, object_pairs_hook=_Pairs, parse_constant=_reject_constant
+        )
+    except json.JSONDecodeError:
+        value = None
+    # Failed after the except block: the decoding error is not chained to it.
+    if value is None:
+        pytest.fail("the output is not valid JSON", pytrace=False)
+    if type(value) is not _Pairs:
+        pytest.fail("the output is not one JSON object", pytrace=False)
+    keys = [key for key, _ in value]
+    if len(set(keys)) != len(keys):
+        pytest.fail("the output repeats a key", pytrace=False)
+    for _, item in value:
+        if item is not None and type(item) not in (str, int):
+            pytest.fail("the output holds a value of another type", pytrace=False)
+    fields = dict(value)
+    compact = json.dumps(fields, ensure_ascii=True, separators=_JSON_LINE_SEPARATORS)
+    if compact != line:
+        pytest.fail("the output is not in the compact form", pytrace=False)
+    if expected is not None:
+        assert [(key, type(item).__name__, item) for key, item in value] == [
+            (key, type(item).__name__, item) for key, item in expected.items()
+        ]
+    return fields
+
+
+@pytest.fixture
+def json_line() -> JsonLine:
+    """``json_line_of``, for the tests that read the output of the command."""
+    return json_line_of
 
 
 def trigger_modes(conn: PgConnection) -> dict[str, str]:

@@ -3,7 +3,8 @@
 Tests marked ``db`` run the installed command in a separate process with
 ``run_verify``, against the real PostgreSQL. The others call ``main`` in-process with
 ``verify`` replaced. A password of the DSN (a random canary for the DSNs built here)
-must never appear in stdout or stderr. All values are fictional.
+must never appear in stdout or stderr. Every line is one JSON object (review.md R5,
+V7), read with ``json_line`` of conftest.py. All values are fictional.
 """
 
 import io
@@ -35,7 +36,9 @@ NO_ROLE_LOGIN = "tracechain_test_norole_login"
 MEMBER_LOGIN = "tracechain_test_member_login"
 UPDATE_TRIGGER = "tracechain_entries_no_update"
 HASH = re.compile(r"sha256:[0-9a-f]{64}")
-USAGE_ERROR = "ERROR arguments: usage: tracechain verify\n"
+USAGE_ERROR = (
+    '{"result":"error","step":"arguments","reason":"usage: tracechain verify"}\n'
+)
 
 
 class Dsn(Protocol):
@@ -54,6 +57,7 @@ class TracechainDsns(Protocol):
 
 
 RunVerify = Callable[[Dsn | str | None], Completed]
+JsonLine = Callable[[str, dict[str, object] | None], dict[str, object]]
 
 
 # Helpers.
@@ -94,16 +98,45 @@ def assert_secret_absent(completed: Completed, secret: str) -> None:
     assert not leaked, "the password appears in the output of the command"
 
 
-def assert_error(completed: Completed, step: str, secret: str | None) -> str:
-    """Exit 2, nothing on stdout, one ``ERROR <step>: `` line on stderr; its reason."""
+def ok(entries: int, last_seq: int | None, last_hash: str | None) -> dict[str, object]:
+    return {
+        "result": "ok",
+        "entries": entries,
+        "last_seq": last_seq,
+        "last_entry_hash": last_hash,
+    }
+
+
+def anomaly(
+    anomaly_type: str, seq: int | None, expected: str, found: str
+) -> dict[str, object]:
+    return {
+        "result": "anomaly",
+        "type": anomaly_type,
+        "seq": seq,
+        "expected": expected,
+        "found": found,
+    }
+
+
+def error(step: str, reason: str) -> dict[str, object]:
+    return {"result": "error", "step": step, "reason": reason}
+
+
+def assert_error(
+    json_line: JsonLine, completed: Completed, step: str, secret: str | None
+) -> str:
+    """Exit 2, nothing on stdout, one error object of ``step`` on stderr; its reason."""
     if secret is not None:
         assert_secret_absent(completed, secret)
     assert completed.returncode == 2
     assert completed.stdout == ""
-    lines = completed.stderr.splitlines()
-    assert len(lines) == 1
-    assert lines[0].startswith(f"ERROR {step}: ")
-    return lines[0].removeprefix(f"ERROR {step}: ")
+    fields = json_line(completed.stderr, None)
+    assert list(fields) == ["result", "step", "reason"]
+    assert (fields["result"], fields["step"]) == ("error", step)
+    reason = fields["reason"]
+    assert type(reason) is str
+    return reason
 
 
 def closed_port() -> int:
@@ -150,14 +183,17 @@ def test_tc12_intact_log_prints_last_seq_and_hash(
     writer_journal: Journal,
     chain_check: ChainCheck,
     run_verify: RunVerify,
+    json_line: JsonLine,
 ) -> None:
     entries = append_entries(writer_journal, 100)
     assert chain_check() == 100
     completed = run_verify(pg_tracechain.reader)
     assert_secret_absent(completed, password_of(pg_tracechain.reader))
     assert HASH.fullmatch(entries[-1].entry_hash) is not None
+    json_line(completed.stdout, ok(100, 100, entries[-1].entry_hash))
     assert completed.stdout == (
-        f"OK entries=100 last_seq=100 last_entry_hash={entries[-1].entry_hash}\n"
+        f'{{"result":"ok","entries":100,"last_seq":100,'
+        f'"last_entry_hash":"{entries[-1].entry_hash}"}}\n'
     )
     assert completed.stderr == ""
     assert completed.returncode == 0
@@ -165,13 +201,14 @@ def test_tc12_intact_log_prints_last_seq_and_hash(
 
 @pytest.mark.db
 def test_tc18_empty_log_is_valid(
-    pg_tracechain: TracechainDsns, run_verify: RunVerify
+    pg_tracechain: TracechainDsns, run_verify: RunVerify, json_line: JsonLine
 ) -> None:
     completed = run_verify(pg_tracechain.reader)
     assert_secret_absent(completed, password_of(pg_tracechain.reader))
+    json_line(completed.stdout, ok(0, None, None))
     assert (completed.returncode, completed.stdout, completed.stderr) == (
         0,
-        "OK entries=0\n",
+        '{"result":"ok","entries":0,"last_seq":null,"last_entry_hash":null}\n',
         "",
     )
 
@@ -186,6 +223,7 @@ def test_tc17_unknown_format_version_exits_1(
     writer_journal: Journal,
     tamper: Tamper,
     run_verify: RunVerify,
+    json_line: JsonLine,
 ) -> None:
     append_entries(writer_journal, 100)
     assert stored(pg_admin, "format_version", 50) == 1
@@ -197,7 +235,7 @@ def test_tc17_unknown_format_version_exits_1(
     assert stored(pg_admin, "format_version", 50) == 2
     completed = run_verify(pg_tracechain.reader)
     assert_secret_absent(completed, password_of(pg_tracechain.reader))
-    assert completed.stdout == "ANOMALY type=UNKNOWN_FORMAT seq=50 expected=1 found=2\n"
+    json_line(completed.stdout, anomaly("UNKNOWN_FORMAT", 50, "1", "2"))
     assert completed.stderr == ""
     assert completed.returncode == 1
 
@@ -209,6 +247,7 @@ def test_tc33_disabled_trigger_exits_1(
     writer_journal: Journal,
     chain_check: ChainCheck,
     run_verify: RunVerify,
+    json_line: JsonLine,
 ) -> None:
     append_entries(writer_journal, 10)
     pg_admin.execute(f"ALTER TABLE {TABLE} DISABLE TRIGGER {UPDATE_TRIGGER}")
@@ -218,11 +257,19 @@ def test_tc33_disabled_trigger_exits_1(
     assert_secret_absent(completed, password_of(pg_tracechain.reader))
     assert completed.returncode == 1
     assert completed.stderr == ""
-    assert completed.stdout.startswith(
-        f"ANOMALY type=PROTECTION_MISSING seq=- expected=trigger {UPDATE_TRIGGER}: "
+    fields = json_line(completed.stdout, None)
+    assert list(fields) == ["result", "type", "seq", "expected", "found"]
+    assert (fields["result"], fields["type"], fields["seq"]) == (
+        "anomaly",
+        "PROTECTION_MISSING",
+        None,
     )
-    assert completed.stdout.endswith(" mode D\n")
-    assert completed.stdout.count("\n") == 1
+    expected = fields["expected"]
+    assert type(expected) is str
+    assert expected.startswith(f"trigger {UPDATE_TRIGGER}: ")
+    found = fields["found"]
+    assert type(found) is str
+    assert found.endswith(", mode D")
 
 
 # Execution errors (TC-19) and refused sessions (D107).
@@ -239,7 +286,7 @@ def test_tc33_disabled_trigger_exits_1(
     ],
 )
 def test_tc19_execution_errors_exit_2(
-    case: str, step: str, reason: str, run_verify: RunVerify
+    case: str, step: str, reason: str, run_verify: RunVerify, json_line: JsonLine
 ) -> None:
     secret = canary()
     port = closed_port()
@@ -256,43 +303,54 @@ def test_tc19_execution_errors_exit_2(
         "empty-value": "",
         "blank-value": " \t ",
     }
-    assert assert_error(run_verify(dsns[case]), step, secret) == reason
+    assert assert_error(json_line, run_verify(dsns[case]), step, secret) == reason
 
 
 @pytest.mark.db
 def test_tc19_login_member_of_no_role_exits_2(
-    pg_tracechain: TracechainDsns, pg_admin: PgConnection, run_verify: RunVerify
+    pg_tracechain: TracechainDsns,
+    pg_admin: PgConnection,
+    run_verify: RunVerify,
+    json_line: JsonLine,
 ) -> None:
     password = create_login_without_role(pg_admin, NO_ROLE_LOGIN)
     dsn = make_conninfo(
         pg_tracechain.superuser.reveal(), user=NO_ROLE_LOGIN, password=password
     )
-    reason = assert_error(run_verify(dsn), "protections", password)
+    reason = assert_error(json_line, run_verify(dsn), "protections", password)
     assert reason == "InsufficientPrivilege"
 
 
 @pytest.mark.db
 def test_superuser_session_exits_2(
-    pg_tracechain: TracechainDsns, run_verify: RunVerify
+    pg_tracechain: TracechainDsns, run_verify: RunVerify, json_line: JsonLine
 ) -> None:
     completed = run_verify(pg_tracechain.superuser)
-    reason = assert_error(completed, "role_check", password_of(pg_tracechain.superuser))
+    secret = password_of(pg_tracechain.superuser)
+    reason = assert_error(json_line, completed, "role_check", secret)
     assert reason == "the session role is not a read-only role (superuser)"
 
 
 @pytest.mark.db
 def test_writer_session_exits_2(
-    pg_tracechain: TracechainDsns, writer_journal: Journal, run_verify: RunVerify
+    pg_tracechain: TracechainDsns,
+    writer_journal: Journal,
+    run_verify: RunVerify,
+    json_line: JsonLine,
 ) -> None:
     append_entries(writer_journal, 2)
     completed = run_verify(pg_tracechain.writer)
-    reason = assert_error(completed, "role_check", password_of(pg_tracechain.writer))
+    secret = password_of(pg_tracechain.writer)
+    reason = assert_error(json_line, completed, "role_check", secret)
     assert reason == "the session role is not a read-only role (has INSERT)"
 
 
 @pytest.mark.db
 def test_reader_login_that_can_set_role_to_the_writer_exits_2(
-    pg_tracechain: TracechainDsns, pg_admin: PgConnection, run_verify: RunVerify
+    pg_tracechain: TracechainDsns,
+    pg_admin: PgConnection,
+    run_verify: RunVerify,
+    json_line: JsonLine,
 ) -> None:
     # D107: member of tracechain_reader, and of tracechain_writer WITH INHERIT FALSE,
     # SET TRUE: its own privileges show SELECT only, but SET ROLE gives INSERT.
@@ -307,7 +365,7 @@ def test_reader_login_that_can_set_role_to_the_writer_exits_2(
     dsn = make_conninfo(
         pg_tracechain.superuser.reveal(), user=MEMBER_LOGIN, password=password
     )
-    reason = assert_error(run_verify(dsn), "role_check", password)
+    reason = assert_error(json_line, run_verify(dsn), "role_check", password)
     assert reason == (
         "the session role is not a read-only role (member of a role that has INSERT)"
     )
@@ -315,20 +373,64 @@ def test_reader_login_that_can_set_role_to_the_writer_exits_2(
 
 @pytest.mark.db
 def test_dropped_table_exits_1(
-    pg_tracechain: TracechainDsns, pg_admin: PgConnection, run_verify: RunVerify
+    pg_tracechain: TracechainDsns,
+    pg_admin: PgConnection,
+    run_verify: RunVerify,
+    json_line: JsonLine,
 ) -> None:
     pg_admin.execute(f"DROP TABLE {TABLE}")
     completed = run_verify(pg_tracechain.reader)
     assert_secret_absent(completed, password_of(pg_tracechain.reader))
-    assert (completed.returncode, completed.stdout, completed.stderr) == (
-        1,
-        "ANOMALY type=PROTECTION_MISSING seq=- expected=table"
-        f" {TABLE}: permanent ordinary table, not a partition found=missing\n",
-        "",
+    assert (completed.returncode, completed.stderr) == (1, "")
+    json_line(
+        completed.stdout,
+        anomaly(
+            "PROTECTION_MISSING",
+            None,
+            f"table {TABLE}: permanent ordinary table, not a partition",
+            "missing",
+        ),
     )
 
 
-def test_malformed_dsn_exits_2_without_the_password(run_verify: RunVerify) -> None:
+@pytest.mark.db
+def test_catalogue_name_with_escape_and_non_ascii_is_printed_escaped(
+    pg_tracechain: TracechainDsns,
+    pg_admin: PgConnection,
+    writer_journal: Journal,
+    run_verify: RunVerify,
+    json_line: JsonLine,
+) -> None:
+    # A rule whose name holds a terminal escape sequence and a fictional non-ASCII
+    # name: _verify.py escapes it (R12), the JSON escaping of the command keeps the
+    # line printable ASCII (R5).
+    append_entries(writer_journal, 2)
+    name = "tracechain_test_\x1b[2J_Zo\u00e9"
+    pg_admin.execute(
+        sql.SQL("CREATE RULE {} AS ON INSERT TO {} DO INSTEAD NOTHING").format(
+            sql.Identifier(name), sql.SQL(TABLE)
+        )
+    )
+    completed = run_verify(pg_tracechain.reader)
+    assert_secret_absent(completed, password_of(pg_tracechain.reader))
+    assert (completed.returncode, completed.stderr) == (1, "")
+    assert "\x1b" not in completed.stdout
+    assert completed.stdout.isascii()
+    fields = json_line(completed.stdout, None)
+    assert (fields["result"], fields["type"], fields["seq"]) == (
+        "anomaly",
+        "PROTECTION_MISSING",
+        None,
+    )
+    found = fields["found"]
+    assert type(found) is str
+    assert "tracechain_test_\\x1b[2J_Zo\\xe9" in found
+    assert "\x1b" not in found
+
+
+def test_malformed_dsn_exits_2_without_the_password(
+    run_verify: RunVerify, json_line: JsonLine
+) -> None:
     # libpq copies a fragment of a malformed string into its message.
     secret = canary()
     for dsn in (
@@ -338,7 +440,7 @@ def test_malformed_dsn_exits_2_without_the_password(run_verify: RunVerify) -> No
         f"postgresql://user:{secret}@[127.0.0.1/tracechain_test",
     ):
         completed = run_verify(dsn)
-        assert_error(completed, "connect", secret)
+        assert_error(json_line, completed, "connect", secret)
 
 
 # Usage errors.
@@ -379,7 +481,9 @@ def run_command(arguments: list[str], dsn: str) -> Completed:
         pytest.param(["ver"], id="abbreviated-subcommand"),
     ],
 )
-def test_usage_errors_exit_2_without_the_arguments(arguments: list[str]) -> None:
+def test_usage_errors_exit_2_without_the_arguments(
+    arguments: list[str], json_line: JsonLine
+) -> None:
     secret = canary()
     given = [argument.replace("SECRET", secret) for argument in arguments]
     # The DSN names a closed port: a usage error must stop before any connection.
@@ -391,6 +495,7 @@ def test_usage_errors_exit_2_without_the_arguments(arguments: list[str]) -> None
         "",
         USAGE_ERROR,
     )
+    json_line(completed.stderr, error("arguments", "usage: tracechain verify"))
 
 
 # In-process main, verify replaced: the mapping of results to exit codes.
@@ -422,31 +527,37 @@ def replace_verify(monkeypatch: pytest.MonkeyPatch, outcome: object) -> list[str
 @pytest.mark.parametrize(
     ("outcome", "code", "stdout"),
     [
-        pytest.param(Valid(0, None, None), 0, "OK entries=0\n", id="empty"),
+        pytest.param(
+            Valid(0, None, None),
+            0,
+            '{"result":"ok","entries":0,"last_seq":null,"last_entry_hash":null}\n',
+            id="empty",
+        ),
         pytest.param(
             Valid(3, 3, FAKE_HASH),
             0,
-            f"OK entries=3 last_seq=3 last_entry_hash={FAKE_HASH}\n",
+            f'{{"result":"ok","entries":3,"last_seq":3,"last_entry_hash":"{FAKE_HASH}"}}\n',
             id="valid",
         ),
         pytest.param(
             Anomaly("HASH_MISMATCH", 7, FAKE_HASH, "not a hash (length 3)"),
             1,
-            f"ANOMALY type=HASH_MISMATCH seq=7 expected={FAKE_HASH}"
-            " found=not a hash (length 3)\n",
+            f'{{"result":"anomaly","type":"HASH_MISMATCH","seq":7,'
+            f'"expected":"{FAKE_HASH}","found":"not a hash (length 3)"}}\n',
             id="hash-mismatch",
         ),
         pytest.param(
             Anomaly("PROTECTION_MISSING", None, "trigger x: mode A", "mode D"),
             1,
-            "ANOMALY type=PROTECTION_MISSING seq=- expected=trigger x: mode A"
-            " found=mode D\n",
+            '{"result":"anomaly","type":"PROTECTION_MISSING","seq":null,'
+            '"expected":"trigger x: mode A","found":"mode D"}\n',
             id="protection-missing",
         ),
         pytest.param(
             Anomaly("SEQ_GAP", 2, "2", "not an integer (type bool)"),
             1,
-            "ANOMALY type=SEQ_GAP seq=2 expected=2 found=not an integer (type bool)\n",
+            '{"result":"anomaly","type":"SEQ_GAP","seq":2,'
+            '"expected":"2","found":"not an integer (type bool)"}\n',
             id="seq-gap",
         ),
     ],
@@ -486,7 +597,10 @@ def test_inconsistent_valid_result_exits_2(
 ) -> None:
     replace_verify(monkeypatch, outcome)
     assert cli.main(["verify"]) == 2
-    assert capsys.readouterr() == ("", "ERROR result: inconsistent valid result\n")
+    assert capsys.readouterr() == (
+        "",
+        '{"result":"error","step":"result","reason":"inconsistent valid result"}\n',
+    )
 
 
 def test_object_of_another_type_exits_2(
@@ -494,7 +608,10 @@ def test_object_of_another_type_exits_2(
 ) -> None:
     replace_verify(monkeypatch, "OK entries=0")
     assert cli.main(["verify"]) == 2
-    assert capsys.readouterr() == ("", "ERROR unexpected: AttributeError\n")
+    assert capsys.readouterr() == (
+        "",
+        '{"result":"error","step":"unexpected","reason":"AttributeError"}\n',
+    )
 
 
 def test_verify_error_exits_2_with_step_and_detail(
@@ -502,7 +619,10 @@ def test_verify_error_exits_2_with_step_and_detail(
 ) -> None:
     replace_verify(monkeypatch, VerifyError("read_chain", "QueryCanceled"))
     assert cli.main(["verify"]) == 2
-    assert capsys.readouterr() == ("", "ERROR read_chain: QueryCanceled\n")
+    assert capsys.readouterr() == (
+        "",
+        '{"result":"error","step":"read_chain","reason":"QueryCanceled"}\n',
+    )
 
 
 @pytest.mark.parametrize(
@@ -526,21 +646,207 @@ def test_unexpected_exception_exits_2_with_its_type_only(
     out, err = capsys.readouterr()
     assert fake_dsn not in out
     assert fake_dsn not in err
-    assert (out, err) == ("", f"ERROR unexpected: {error.__name__}\n")
-
-
-def test_printed_lines_are_printable_ascii(
-    fake_dsn: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    replace_verify(
-        monkeypatch, Anomaly("PROTECTION_MISSING", None, "a\x1b[2Jb\nc", "d\u00e9")
+    assert (out, err) == (
+        "",
+        f'{{"result":"error","step":"unexpected","reason":"{error.__name__}"}}\n',
     )
+
+
+# JSON lines (review.md R5, V7): one line, one object, keys in a fixed order, printable
+# ASCII only. A fictional name and a terminal escape sequence stand for what a tampered
+# catalogue or a bug of _verify.py could hand to the command.
+
+ESCAPE = "\x1b[2J"
+FICTIONAL_NAME = "Zo\u00e9 Exemple"
+HOSTILE = f'{ESCAPE}{FICTIONAL_NAME}\n\x7f"\\'
+# HOSTILE as json.dumps(..., ensure_ascii=True) writes it, between the quotes.
+HOSTILE_ESCAPED = '\\u001b[2JZo\\u00e9 Exemple\\n\\u007f\\"\\\\'
+
+
+@pytest.mark.parametrize(
+    ("argv", "outcome", "code", "stream", "expected"),
+    [
+        pytest.param(
+            ["verify"], Valid(0, None, None), 0, "out", ok(0, None, None), id="empty"
+        ),
+        pytest.param(
+            ["verify"], Valid(5, 5, FAKE_HASH), 0, "out", ok(5, 5, FAKE_HASH), id="ok"
+        ),
+        pytest.param(
+            ["verify"],
+            Anomaly("SEQ_GAP", 4, "4", "5"),
+            1,
+            "out",
+            anomaly("SEQ_GAP", 4, "4", "5"),
+            id="anomaly",
+        ),
+        pytest.param(
+            ["verify"],
+            Anomaly("PROTECTION_MISSING", None, "rules on t: none", "r"),
+            1,
+            "out",
+            anomaly("PROTECTION_MISSING", None, "rules on t: none", "r"),
+            id="anomaly-without-seq",
+        ),
+        pytest.param(
+            ["verify"],
+            VerifyError("connect", "OperationalError"),
+            2,
+            "err",
+            error("connect", "OperationalError"),
+            id="error",
+        ),
+        pytest.param(
+            ["verify", "--help"],
+            Valid(0, None, None),
+            2,
+            "err",
+            error("arguments", "usage: tracechain verify"),
+            id="usage",
+        ),
+    ],
+)
+def test_output_is_one_json_line_with_keys_in_order(
+    argv: list[str],
+    outcome: object,
+    code: int,
+    stream: str,
+    expected: dict[str, object],
+    fake_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    json_line: JsonLine,
+) -> None:
+    replace_verify(monkeypatch, outcome)
+    assert cli.main(argv) == code
+    out, err = capsys.readouterr()
+    printed, other = (out, err) if stream == "out" else (err, out)
+    assert other == ""
+    # json_line checks one line, valid JSON, compact form, printable ASCII, and the
+    # keys in the order of expected with values of the same type.
+    fields = json_line(printed, expected)
+    assert list(fields) == list(expected)
+
+
+def test_escape_sequence_and_non_ascii_name_are_escaped(
+    fake_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    json_line: JsonLine,
+) -> None:
+    # Raw values, as if _verify.py had not escaped them: the JSON escaping of the
+    # command is the second layer (R23).
+    replace_verify(monkeypatch, Anomaly("PROTECTION_MISSING", None, HOSTILE, HOSTILE))
     assert cli.main(["verify"]) == 1
     out, err = capsys.readouterr()
-    assert out == (
-        "ANOMALY type=PROTECTION_MISSING seq=- expected=a\\x1b[2Jb\\nc found=d\\xe9\n"
-    )
     assert err == ""
+    assert out == (
+        '{"result":"anomaly","type":"PROTECTION_MISSING","seq":null,'
+        f'"expected":"{HOSTILE_ESCAPED}","found":"{HOSTILE_ESCAPED}"}}\n'
+    )
+    assert "\x1b" not in out
+    assert out.isascii()
+    # Escaped, not dropped: the decoded values are the values given.
+    fields = json_line(out, None)
+    assert (fields["expected"], fields["found"]) == (HOSTILE, HOSTILE)
+
+
+def test_escape_sequence_in_an_error_reason_is_escaped(
+    fake_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    json_line: JsonLine,
+) -> None:
+    replace_verify(monkeypatch, VerifyError("read_chain", HOSTILE))
+    assert cli.main(["verify"]) == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == (
+        f'{{"result":"error","step":"read_chain","reason":"{HOSTILE_ESCAPED}"}}\n'
+    )
+    assert json_line(err, None)["reason"] == HOSTILE
+
+
+HOSTILE_SCRIPT = """
+import sys
+from jalonia.tracechain import _cli
+from jalonia.tracechain._verify import Anomaly, VerifyError
+hostile = "\\x1b[2JZo\\u00e9 Exemple"
+if sys.argv[1] == "anomaly":
+    _cli.verify = lambda conninfo: Anomaly("PROTECTION_MISSING", None, hostile, hostile)
+else:
+    def failing(conninfo):
+        raise VerifyError("read_chain", hostile)
+    _cli.verify = failing
+sys.exit(_cli.main(["verify"]))
+"""
+
+
+@pytest.mark.parametrize(("case", "code"), [("anomaly", 1), ("error", 2)])
+def test_output_bytes_are_printable_ascii(case: str, code: int) -> None:
+    # The bytes the terminal would receive, whatever the encoding of the streams.
+    environment = {
+        name: os.environ[name] for name in ("PATH", "HOME") if name in os.environ
+    }
+    environment["TRACECHAIN_DSN"] = f"host=127.0.0.1 password={canary()}"
+    environment["PYTHONIOENCODING"] = "utf-8"
+    # S603: the interpreter of the test run with a script written in this file.
+    completed = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", HOSTILE_SCRIPT, case],
+        env=environment,
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == code
+    printed, other = (
+        (completed.stdout, completed.stderr)
+        if case == "anomaly"
+        else (completed.stderr, completed.stdout)
+    )
+    assert other == b""
+    assert printed.endswith(b"\n")
+    assert printed.count(b"\n") == 1
+    assert all(0x20 <= byte <= 0x7E for byte in printed[:-1])
+    assert b"\x1b" not in printed
+    assert b"\\u001b[2JZo\\u00e9 Exemple" in printed
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        pytest.param(Anomaly("SEQ_GAP", True, "2", "3"), id="bool-seq"),  # type: ignore[arg-type]
+        pytest.param(Anomaly("SEQ_GAP", "2", "2", "3"), id="text-seq"),  # type: ignore[arg-type]
+        pytest.param(Anomaly("SEQ_GAP", 2, 2, "3"), id="integer-expected"),  # type: ignore[arg-type]
+        pytest.param(Anomaly("SEQ_GAP", 2, "2", None), id="no-found"),  # type: ignore[arg-type]
+        pytest.param(Anomaly(None, 2, "2", "3"), id="no-type"),  # type: ignore[arg-type]
+    ],
+)
+def test_inconsistent_anomaly_result_exits_2(
+    outcome: Anomaly,
+    fake_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Deny by default: a line whose types differ from the documented ones is never
+    # printed, and the result is not taken as an anomaly nor as valid.
+    replace_verify(monkeypatch, outcome)
+    assert cli.main(["verify"]) == 2
+    assert capsys.readouterr() == (
+        "",
+        '{"result":"error","step":"result","reason":"inconsistent anomaly result"}\n',
+    )
+
+
+def test_verify_error_with_a_detail_of_another_type_exits_2(
+    fake_dsn: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    replace_verify(monkeypatch, VerifyError("read_chain", 7))  # type: ignore[arg-type]
+    assert cli.main(["verify"]) == 2
+    assert capsys.readouterr() == (
+        "",
+        '{"result":"error","step":"result","reason":"inconsistent error"}\n',
+    )
 
 
 @pytest.mark.parametrize("value", [None, "", "  "])
@@ -556,7 +862,11 @@ def test_missing_or_empty_variable_never_calls_verify(
     calls = replace_verify(monkeypatch, Valid(0, None, None))
     assert cli.main(["verify"]) == 2
     state = "is not set" if value is None else "is empty"
-    assert capsys.readouterr() == ("", f"ERROR environment: TRACECHAIN_DSN {state}\n")
+    assert capsys.readouterr() == (
+        "",
+        '{"result":"error","step":"environment",'
+        f'"reason":"TRACECHAIN_DSN {state}"}}\n',
+    )
     assert calls == []
 
 
@@ -620,7 +930,9 @@ def test_failed_stdout_exits_2(
     assert cli.main(["verify"]) == 2
     # OSError with errno EPIPE is built as BrokenPipeError.
     expected = "OSError" if failing == "write" else "BrokenPipeError"
-    assert capsys.readouterr().err == f"ERROR unexpected: {expected}\n"
+    assert capsys.readouterr().err == (
+        f'{{"result":"error","step":"unexpected","reason":"{expected}"}}\n'
+    )
 
 
 @pytest.mark.parametrize("failing", ["write", "flush"])
@@ -669,7 +981,7 @@ def test_closed_stdout_pipe_exits_2() -> None:
         os.close(write_end)
     assert (completed.returncode, completed.stderr) == (
         2,
-        "ERROR unexpected: BrokenPipeError\n",
+        '{"result":"error","step":"unexpected","reason":"BrokenPipeError"}\n',
     )
 
 
@@ -680,7 +992,7 @@ def test_full_device_on_stdout_exits_2() -> None:
         completed = run_script_with_stdout(full.fileno())
     assert (completed.returncode, completed.stderr) == (
         2,
-        "ERROR unexpected: OSError\n",
+        '{"result":"error","step":"unexpected","reason":"OSError"}\n',
     )
 
 
