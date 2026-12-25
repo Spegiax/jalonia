@@ -124,6 +124,17 @@ _KEY_DODGES = (
 _PG_MAJORS = ["16", "17", "18"]
 _PG_ENTRY = re.compile(r"^- pg: (\d+)$")
 _SERVICE_IMAGE = "image: ${{ matrix.image }}"
+# No job-level if, env, container or other key: an if (matrix.pg == 18) would skip
+# versions while the matrix still lists them.
+_DATABASE_JOB_KEYS = [
+    "name",
+    "strategy",
+    "runs-on",
+    "timeout-minutes",
+    "services",
+    "steps",
+]
+_COMPOSE_REFUSED = "compose must hold one PostgreSQL image pinned by tag and digest"
 
 
 def key_dodges(text: str) -> list[str]:
@@ -192,7 +203,9 @@ def _job_image_problems(
 ) -> tuple[list[tuple[str, str]], list[str]]:
     """The matrix of a job holding an image, and what is wrong with it.
 
-    The job uses ``image: ${{ matrix.image }}`` as its only service image, right under
+    The job keys are exactly ``_DATABASE_JOB_KEYS``, in this order, so no job-level
+    ``if`` can skip a version. The job uses ``image: ${{ matrix.image }}`` as its only
+    service image, right under
     ``services:`` then ``postgres:``. Its matrix lists PostgreSQL 16, 17 and 18 in this
     order, each pinned by tag and digest on its own major version, 18 being the
     compose image. A literal service image or any other expression is refused.
@@ -201,6 +214,9 @@ def _job_image_problems(
     if entries is None:
         return [], [f"{name}: no matrix of PostgreSQL images in the exact form"]
     problems = []
+    keys = [key.split(":")[0] for key in _job_keys(body)]
+    if keys != _DATABASE_JOB_KEYS:
+        problems.append(f"{name}: job keys {keys} instead of {_DATABASE_JOB_KEYS}")
     if [pg for pg, _ in entries] != _PG_MAJORS:
         problems.append(f"{name}: the matrix does not list exactly pg {_PG_MAJORS}")
     for pg, image in entries:
@@ -238,7 +254,7 @@ def image_problems(compose: str, workflow: str) -> list[str]:
         or len(reference) != 1
         or not _DIGEST.match(reference[0])
     ):
-        return ["compose must hold one PostgreSQL image pinned by tag and digest"]
+        return [_COMPOSE_REFUSED]
     if dodges := key_dodges(workflow):
         return dodges
     jobs, problems = _jobs(workflow)
@@ -735,7 +751,6 @@ def test_ci_uses_the_compose_postgresql_image() -> None:
 
 
 SHA = "a" * 40
-IMAGE = f"postgres:1.2-trixie@sha256:{'b' * 64}"
 
 
 @pytest.mark.parametrize(
@@ -768,23 +783,6 @@ def test_a_wrong_or_missing_uv_version_is_seen(
 ) -> None:
     step = f"      - uses: astral-sh/setup-uv@{SHA} # v1\n        with:\n{inputs}"
     assert setup_uv_versions(step) == [expected]
-
-
-@pytest.mark.parametrize(
-    ("compose", "workflow"),
-    [
-        (f"image: {IMAGE}\n", f"image: {IMAGE[:-1]}c\n"),
-        (f"image: {IMAGE}\n", "image: postgres:1.2-trixie\n"),
-        (f"image: {IMAGE}\n", f"image: {IMAGE}\nimage: postgres:latest\n"),
-        (f"image: {IMAGE}\n", ""),
-        ("image: postgres:1.2-trixie\n", "image: postgres:1.2-trixie\n"),
-        ("", f"image: {IMAGE}\n"),
-    ],
-)
-def test_a_diverging_or_undigested_image_is_reported(
-    compose: str, workflow: str
-) -> None:
-    assert image_problems(compose, workflow) != []
 
 
 CI = ROOT / ".github" / "workflows" / "ci.yml"
@@ -1094,7 +1092,7 @@ def test_an_image_in_another_form_is_reported(workflow: str) -> None:
 
 def test_a_compose_image_in_another_form_is_reported() -> None:
     compose = f"image: {_REFERENCE}\nimage: postgres:latest # other\n"
-    assert image_problems(compose, f"image: {_REFERENCE}\n") != []
+    assert image_problems(compose, CI.read_text(encoding="utf-8")) == [_COMPOSE_REFUSED]
 
 
 @pytest.mark.parametrize(
@@ -1437,117 +1435,223 @@ def test_ci_runs_the_decided_postgresql_images() -> None:
     assert _PG18 == _REFERENCE
 
 
+_NOT_PINNED = "is not pinned by tag and digest"
+_NOT_LISTED = "the matrix does not list exactly pg"
+_NOT_FORM = "no matrix of PostgreSQL images in the exact form"
+_NOT_SAME = "the jobs do not list the same PostgreSQL images"
+_NOT_COMPOSE = "the pg 18 image is not the compose image"
+_NOT_SERVICE = "the service image is not exactly"
+_NOT_THERE = "is not the postgres service image"
+_OUTSIDE = "an image key outside a job"
+
+
 @pytest.mark.parametrize(
-    "workflow",
+    ("workflow", "expected"),
     [
         # Tag without digest, in one job or in both.
-        _broken(f"image: {_PG16}\n", "image: postgres:16.16-trixie\n"),
-        _broken(f"image: {_PG17}\n", "image: postgres:17.12-trixie\n", 2),
-        _broken(f"image: {_PG18}\n", "image: postgres:18.7-trixie\n", 2),
+        (_broken(f"image: {_PG16}\n", "image: postgres:16.16-trixie\n"), _NOT_PINNED),
+        (
+            _broken(f"image: {_PG17}\n", "image: postgres:17.12-trixie\n", 2),
+            _NOT_PINNED,
+        ),
+        (_broken(f"image: {_PG18}\n", "image: postgres:18.7-trixie\n", 2), _NOT_PINNED),
         # Short digest, wrong algorithm, upper-case hex, no tag.
-        _broken(f"image: {_PG16}\n", f"image: {_PG16[:-1]}\n", 2),
-        _broken(f"image: {_PG17}\n", f"image: {_PG17}0\n", 2),
-        _broken(f"image: {_PG16}\n", f"image: {_PG16.replace('sha256', 'sha512')}\n"),
-        _broken(f"image: {_PG17}\n", f"image: {_PG17.upper()}\n"),
-        _broken(f"image: {_PG16}\n", f"image: postgres@{_PG16.split('@')[1]}\n", 2),
-        _broken(f"image: {_PG16}\n", "image: postgres:latest\n", 2),
+        (_broken(f"image: {_PG16}\n", f"image: {_PG16[:-1]}\n", 2), _NOT_PINNED),
+        (_broken(f"image: {_PG17}\n", f"image: {_PG17}0\n", 2), _NOT_PINNED),
+        (
+            _broken(
+                f"image: {_PG16}\n", f"image: {_PG16.replace('sha256', 'sha512')}\n"
+            ),
+            _NOT_PINNED,
+        ),
+        (_broken(f"image: {_PG17}\n", f"image: {_PG17.upper()}\n"), _NOT_PINNED),
+        (
+            _broken(f"image: {_PG16}\n", f"image: postgres@{_PG16.split('@')[1]}\n", 2),
+            _NOT_PINNED,
+        ),
+        (_broken(f"image: {_PG16}\n", "image: postgres:latest\n", 2), _NOT_PINNED),
         # A version missing, in one job or in both.
-        _broken(_ENTRY16, ""),
-        _broken(_ENTRY17, "", 2),
-        _broken(_ENTRY18, "", 2),
-        _broken(_ENTRY16 + _ENTRY17 + _ENTRY18, "", 2),
+        (_broken(_ENTRY16, ""), _NOT_LISTED),
+        (_broken(_ENTRY17, "", 2), _NOT_LISTED),
+        (_broken(_ENTRY18, "", 2), _NOT_LISTED),
+        (_broken(_ENTRY16 + _ENTRY17 + _ENTRY18, "", 2), _NOT_FORM),
         # An extra version, before or after, in one job or in both.
-        _broken(
-            _ENTRY16,
-            f"          - pg: 15\n            image: postgres:15.9-trixie"
-            f"@sha256:{_OTHER_DIGEST}\n" + _ENTRY16,
-            2,
+        (
+            _broken(
+                _ENTRY16,
+                f"          - pg: 15\n            image: postgres:15.9-trixie"
+                f"@sha256:{_OTHER_DIGEST}\n" + _ENTRY16,
+                2,
+            ),
+            _NOT_LISTED,
         ),
-        _broken(
-            _ENTRY18,
-            _ENTRY18 + f"          - pg: 19\n            image: postgres:19.1-trixie"
-            f"@sha256:{_OTHER_DIGEST}\n",
+        (
+            _broken(
+                _ENTRY18,
+                _ENTRY18
+                + f"          - pg: 19\n            image: postgres:19.1-trixie"
+                f"@sha256:{_OTHER_DIGEST}\n",
+            ),
+            _NOT_LISTED,
         ),
-        _broken(_ENTRY18, _ENTRY18 + _ENTRY18, 2),
+        (_broken(_ENTRY18, _ENTRY18 + _ENTRY18, 2), _NOT_LISTED),
         # Versions reordered, or a major version that does not match its image.
-        _broken(_ENTRY16 + _ENTRY17, _ENTRY17 + _ENTRY16, 2),
-        _broken("          - pg: 16\n", "          - pg: 17\n", 2),
-        _broken(f"image: {_PG16}\n", f"image: {_PG17}\n", 2),
+        (_broken(_ENTRY16 + _ENTRY17, _ENTRY17 + _ENTRY16, 2), _NOT_LISTED),
+        (_broken("          - pg: 16\n", "          - pg: 17\n", 2), _NOT_LISTED),
+        (_broken(f"image: {_PG16}\n", f"image: {_PG17}\n", 2), _NOT_PINNED),
         # Include differing between jobs: each list well formed, not the same.
-        _broken(_PG17, f"{_PG17.split('@')[0]}@sha256:{_OTHER_DIGEST}"),
-        _broken(_PG16, f"postgres:16.15-trixie@sha256:{_OTHER_DIGEST}"),
+        (_broken(_PG17, f"{_PG17.split('@')[0]}@sha256:{_OTHER_DIGEST}"), _NOT_SAME),
+        (_broken(_PG16, f"postgres:16.15-trixie@sha256:{_OTHER_DIGEST}"), _NOT_SAME),
         # The pg 18 image is not the compose image, in both jobs.
-        _broken(_PG18, f"{_PG18.split('@')[0]}@sha256:{_OTHER_DIGEST}", 2),
-        _broken(_PG18, f"postgres:18.6-trixie@{_PG18.split('@')[1]}", 2),
+        (
+            _broken(_PG18, f"{_PG18.split('@')[0]}@sha256:{_OTHER_DIGEST}", 2),
+            _NOT_COMPOSE,
+        ),
+        (
+            _broken(_PG18, f"postgres:18.6-trixie@{_PG18.split('@')[1]}", 2),
+            _NOT_COMPOSE,
+        ),
         # Another expression, or a literal image, as the service image.
-        _broken(_SERVICE_IMAGE, "image: ${{ matrix.img }}"),
-        _broken(_SERVICE_IMAGE, "image: ${{matrix.image}}", 2),
-        _broken(_SERVICE_IMAGE, "image: ${{ matrix.image || 'postgres:latest' }}"),
-        _broken(_SERVICE_IMAGE, "image: ${{ env.IMAGE }}", 2),
-        _broken(_SERVICE_IMAGE, "image: ${{ matrix['image'] }}"),
-        _broken(_SERVICE_IMAGE, "image: postgres:latest", 2),
-        _broken(_SERVICE_IMAGE, f"image: {_PG18}", 2),
-        _broken(_SERVICE_IMAGE, f"image: {_PG18}"),
-        _broken(_SERVICE_IMAGE, _SERVICE_IMAGE + " # pinned by the matrix"),
+        (_broken(_SERVICE_IMAGE, "image: ${{ matrix.img }}"), _NOT_SERVICE),
+        (_broken(_SERVICE_IMAGE, "image: ${{matrix.image}}", 2), _NOT_SERVICE),
+        (
+            _broken(_SERVICE_IMAGE, "image: ${{ matrix.image || 'postgres:latest' }}"),
+            _NOT_SERVICE,
+        ),
+        (_broken(_SERVICE_IMAGE, "image: ${{ env.IMAGE }}", 2), _NOT_SERVICE),
+        (_broken(_SERVICE_IMAGE, "image: ${{ matrix['image'] }}"), _NOT_SERVICE),
+        (_broken(_SERVICE_IMAGE, "image: postgres:latest", 2), _NOT_SERVICE),
+        (_broken(_SERVICE_IMAGE, f"image: {_PG18}", 2), _NOT_SERVICE),
+        (_broken(_SERVICE_IMAGE, f"image: {_PG18}"), _NOT_SERVICE),
+        (
+            _broken(_SERVICE_IMAGE, _SERVICE_IMAGE + " # pinned by the matrix"),
+            _NOT_SERVICE,
+        ),
         # The matrix in another form.
-        _broken(_ENTRY16, f"          - {{pg: 16, image: {_PG16}}}\n"),
-        _broken("        include:\n", "        exclude: []\n        include:\n"),
-        _broken("        include:\n", "        include:\n          - pg: 16\n"),
-        _broken(
-            "      matrix:\n        include:\n",
-            "      matrix:\n        image: [postgres:latest]\n        include:\n",
+        (_broken(_ENTRY16, f"          - {{pg: 16, image: {_PG16}}}\n"), _NOT_FORM),
+        (
+            _broken("        include:\n", "        exclude: []\n        include:\n"),
+            _NOT_FORM,
         ),
-        _broken("      matrix:\n", "      matrix: ${{ fromJSON(vars.PG) }}\n  x:\n"),
-        _broken("    strategy:\n", "    strategy: {}\n    x:\n"),
-        _broken(_ENTRY16, _ENTRY16.replace("            image", "              image")),
+        (
+            _broken("        include:\n", "        include:\n          - pg: 16\n"),
+            _NOT_FORM,
+        ),
+        (
+            _broken(
+                "      matrix:\n        include:\n",
+                "      matrix:\n        image: [postgres:latest]\n        include:\n",
+            ),
+            _NOT_FORM,
+        ),
+        (
+            _broken(
+                "      matrix:\n", "      matrix: ${{ fromJSON(vars.PG) }}\n  x:\n"
+            ),
+            _NOT_FORM,
+        ),
+        (_broken("    strategy:\n", "    strategy: {}\n    x:\n"), _NOT_FORM),
+        (
+            _broken(
+                _ENTRY16, _ENTRY16.replace("            image", "              image")
+            ),
+            _NOT_FORM,
+        ),
         # The service image elsewhere, or a second image in the job.
-        _broken(_SERVICE, "      db:\n" + _SERVICE_TAIL),
-        _broken(_SERVICE, _SERVICE + "      cache:\n        image: postgres:latest\n"),
-        _broken(
-            "    services:\n", f"    services:\n      cache:\n        image: {_PG18}\n"
+        (_broken(_SERVICE, "      db:\n" + _SERVICE_TAIL), _NOT_THERE),
+        (
+            _broken(
+                _SERVICE, _SERVICE + "      cache:\n        image: postgres:latest\n"
+            ),
+            _NOT_SERVICE,
         ),
-        _broken(
-            _SERVICE,
-            "      postgres:\n        env:\n          image: ${{ matrix.image }}\n",
+        (
+            _broken(
+                "    services:\n",
+                f"    services:\n      cache:\n        image: {_PG18}\n",
+            ),
+            _NOT_SERVICE,
+        ),
+        (
+            _broken(
+                _SERVICE,
+                "      postgres:\n        env:\n          image: ${{ matrix.image }}\n",
+            ),
+            _NOT_THERE,
         ),
         # An image key outside a job.
-        _broken(_UV_LOCKED, _UV_LOCKED + "  image: postgres:latest\n"),
+        (_broken(_UV_LOCKED, _UV_LOCKED + "  image: postgres:latest\n"), _OUTSIDE),
     ],
 )
-def test_a_wrong_postgresql_matrix_is_reported(workflow: str) -> None:
-    compose = COMPOSE.read_text(encoding="utf-8")
-    assert image_problems(compose, workflow) != []
+def test_a_wrong_postgresql_matrix_is_reported(workflow: str, expected: str) -> None:
+    problems = image_problems(COMPOSE.read_text(encoding="utf-8"), workflow)
+    assert any(expected in problem for problem in problems), problems
+
+
+_ESCAPE = "a double-quoted key with an escape"
+_EXPLICIT = "an explicit ? key"
+_ANCHOR = "a YAML anchor"
+_ALIAS = "a YAML alias"
+_MERGE = "a YAML merge key"
+_CONTAINER = "a job container"
 
 
 @pytest.mark.parametrize(
-    "workflow",
+    ("workflow", "expected"),
     [
         # Each form below holds an image key the line regexes would not see.
-        _broken(_SERVICE, _SERVICE + '        "\\x69mage": postgres:latest\n'),
-        _broken(_SERVICE, _SERVICE + '        "im\\u0061ge": postgres:latest\n'),
-        _broken(_SERVICE, _SERVICE + "        ? image\n        : postgres:latest\n"),
-        _broken(_SERVICE, _SERVICE + "        {? image : postgres:latest}\n"),
-        _broken(
-            _UV_LOCKED,
-            _UV_LOCKED + "  NAME: &key image\n",
-        ).replace(_SERVICE, _SERVICE + "        *key : postgres:latest\n", 1),
-        _broken(_SERVICE, "      postgres: &service\n" + _SERVICE_TAIL)
-        + "  other:\n    services:\n      postgres: *service\n",
-        _broken(_SERVICE, _SERVICE + "        <<: {}\n"),
-        _broken(
-            "    timeout-minutes: 10\n",
-            "    timeout-minutes: 10\n    container: postgres:latest\n",
+        (
+            _broken(_SERVICE, _SERVICE + '        "\\x69mage": postgres:latest\n'),
+            _ESCAPE,
         ),
-        _broken(
-            "    timeout-minutes: 10\n",
-            "    timeout-minutes: 10\n    'container':\n      image: postgres:latest\n",
+        (
+            _broken(_SERVICE, _SERVICE + '        "im\\u0061ge": postgres:latest\n'),
+            _ESCAPE,
+        ),
+        (
+            _broken(
+                _SERVICE, _SERVICE + "        ? image\n        : postgres:latest\n"
+            ),
+            _EXPLICIT,
+        ),
+        (
+            _broken(_SERVICE, _SERVICE + "        {? image : postgres:latest}\n"),
+            _EXPLICIT,
+        ),
+        (
+            _broken(_UV_LOCKED, _UV_LOCKED + "  NAME: &key image\n").replace(
+                _SERVICE, _SERVICE + "        *key : postgres:latest\n", 1
+            ),
+            _ALIAS,
+        ),
+        (
+            _broken(_SERVICE, "      postgres: &service\n" + _SERVICE_TAIL)
+            + "  other:\n    services:\n      postgres: *service\n",
+            _ANCHOR,
+        ),
+        (_broken(_SERVICE, _SERVICE + "        <<: {}\n"), _MERGE),
+        (
+            _broken(
+                "    timeout-minutes: 10\n",
+                "    timeout-minutes: 10\n    container: postgres:latest\n",
+            ),
+            _CONTAINER,
+        ),
+        (
+            _broken(
+                "    timeout-minutes: 10\n",
+                "    timeout-minutes: 10\n    'container':\n"
+                "      image: postgres:latest\n",
+            ),
+            _CONTAINER,
         ),
     ],
 )
-def test_an_image_key_in_a_form_not_read_is_reported(workflow: str) -> None:
-    compose = COMPOSE.read_text(encoding="utf-8")
-    assert key_dodges(workflow) != []
-    assert image_problems(compose, workflow) != []
+def test_an_image_key_in_a_form_not_read_is_reported(
+    workflow: str, expected: str
+) -> None:
+    problems = image_problems(COMPOSE.read_text(encoding="utf-8"), workflow)
+    assert any(problem.startswith(expected + ": ") for problem in problems), problems
 
 
 @pytest.mark.parametrize(
@@ -1563,9 +1667,72 @@ def test_a_compose_image_key_in_a_form_not_read_is_reported(line: str) -> None:
         "    environment:\n", line + "    environment:\n", 1
     )
     assert line in compose
-    assert image_problems(compose, CI.read_text(encoding="utf-8")) != []
+    assert key_dodges(compose) != []
+    assert image_problems(compose, CI.read_text(encoding="utf-8")) == [_COMPOSE_REFUSED]
 
 
 def test_the_real_workflow_and_compose_have_no_unread_form() -> None:
     assert key_dodges(CI.read_text(encoding="utf-8")) == []
     assert key_dodges(COMPOSE.read_text(encoding="utf-8")) == []
+
+
+_TESTS_NAME = "    name: tests-linux (pg ${{ matrix.pg }})\n"
+_SLOW_NAME = "    name: slow-linux (pg ${{ matrix.pg }})\n"
+_JOB_KEYS = "job keys"
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        _broken(_TESTS_NAME, _TESTS_NAME + "    if: ${{ matrix.pg == 18 }}\n"),
+        _broken(_SLOW_NAME, _SLOW_NAME + "    if: ${{ matrix.pg != 16 }}\n"),
+        _broken(_TESTS_NAME, _TESTS_NAME + '    "if": ${{ matrix.pg == 18 }}\n'),
+        _broken(_TESTS_NAME, _TESTS_NAME + "    needs: lint\n"),
+        _broken(_TESTS_NAME, _TESTS_NAME + "    env:\n      PGOPTIONS: -c fsync=off\n"),
+        _broken(_TESTS_NAME, ""),
+        # Keys in another order: runs-on moved before name.
+        _broken(
+            "  tests-linux:\n" + _TESTS_NAME,
+            "  tests-linux:\n    runs-on: ubuntu-26.04\n" + _TESTS_NAME,
+        ).replace(
+            "    runs-on: ubuntu-26.04\n    timeout-minutes: 10\n    services:",
+            "    timeout-minutes: 10\n    services:",
+            1,
+        ),
+    ],
+)
+def test_a_database_job_with_another_key_is_reported(workflow: str) -> None:
+    problems = image_problems(COMPOSE.read_text(encoding="utf-8"), workflow)
+    assert any(_JOB_KEYS in problem for problem in problems), problems
+
+
+# Replaces the minimal workflows of s01, which were refused only because they held
+# no jobs block: each copy below starts from ci.yml.
+@pytest.mark.parametrize(
+    ("compose", "workflow", "expected"),
+    [
+        (None, _broken(_PG18, _PG18[:-1] + "c", 2), _NOT_COMPOSE),
+        (None, _broken(_PG18, _PG18.split("@")[0], 2), _NOT_PINNED),
+        (
+            None,
+            _broken(
+                _SERVICE, _SERVICE + "      cache:\n        image: postgres:latest\n"
+            ),
+            _NOT_SERVICE,
+        ),
+        (None, _broken(_SERVICE_TAIL, "        env: {}\n", 2), _NOT_SERVICE),
+        (f"image: {_PG18.split('@')[0]}\n", None, _COMPOSE_REFUSED),
+        ("", None, _COMPOSE_REFUSED),
+        (f"image: {_PG18}\nimage: {_PG18}\n", None, _COMPOSE_REFUSED),
+    ],
+)
+def test_a_diverging_or_undigested_image_is_reported(
+    compose: str | None, workflow: str | None, expected: str
+) -> None:
+    real_compose = COMPOSE.read_text(encoding="utf-8")
+    real_ci = CI.read_text(encoding="utf-8")
+    problems = image_problems(
+        real_compose if compose is None else compose,
+        real_ci if workflow is None else workflow,
+    )
+    assert any(expected in problem for problem in problems), problems

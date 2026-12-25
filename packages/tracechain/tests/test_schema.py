@@ -52,7 +52,8 @@ READER_LOGIN = "tracechain_test_reader_login"
 INTRUDER = "tracechain_test_intruder"
 MIDDLE = "tracechain_test_middle"
 
-# The eight table privileges of PostgreSQL 17 and later; MAINTAIN grants LOCK TABLE.
+# The seven table privileges of PostgreSQL 16; 17 adds MAINTAIN, which grants
+# VACUUM, ANALYZE, REINDEX and LOCK TABLE. The CI runs 16, 17 and 18 (D80).
 TABLE_PRIVILEGES = (
     "SELECT",
     "INSERT",
@@ -61,8 +62,9 @@ TABLE_PRIVILEGES = (
     "TRUNCATE",
     "REFERENCES",
     "TRIGGER",
-    "MAINTAIN",
 )
+MAINTAIN = "MAINTAIN"
+MAINTAIN_VERSION_NUM = 170000
 EXPECTED_TABLE_PRIVILEGES = {
     OWNER: set(TABLE_PRIVILEGES),
     WRITER: {"INSERT", "SELECT"},
@@ -293,10 +295,31 @@ def assert_script_refused(
     assert catalogue(conn) == before
 
 
+def server_version_num(conn: PgConnection) -> int:
+    row = conn.execute(
+        "SELECT pg_catalog.current_setting('server_version_num')::integer"
+    ).fetchone()
+    assert row is not None
+    version = row[0]
+    assert isinstance(version, int)
+    assert not isinstance(version, bool)
+    return version
+
+
+def has_maintain(conn: PgConnection) -> bool:
+    """MAINTAIN exists from PostgreSQL 17 on; on 16 it is not a privilege at all."""
+    return server_version_num(conn) >= MAINTAIN_VERSION_NUM
+
+
+def server_table_privileges(conn: PgConnection) -> tuple[str, ...]:
+    """Every table privilege of the server under test."""
+    return (*TABLE_PRIVILEGES, MAINTAIN) if has_maintain(conn) else TABLE_PRIVILEGES
+
+
 def table_privileges(conn: PgConnection, role: str) -> set[str]:
     return {
         privilege
-        for privilege in TABLE_PRIVILEGES
+        for privilege in server_table_privileges(conn)
         if conn.execute(
             "SELECT pg_catalog.has_table_privilege(%s, %s, %s)",
             (role, TABLE, privilege),
@@ -332,6 +355,8 @@ def assert_catalogue_facts(conn: PgConnection) -> None:
     )
 
     for role, expected in EXPECTED_TABLE_PRIVILEGES.items():
+        if role == OWNER:
+            expected = set(server_table_privileges(conn))
         assert table_privileges(conn, role) == expected, role
         for privilege in ("SELECT", "INSERT", "UPDATE", "REFERENCES"):
             has_column = scalar(
@@ -523,7 +548,7 @@ def test_tc09_owner_is_refused_by_the_triggers(
     insert_entry(pg_writer)
     before = rows(pg_admin)
     query, operation = OWNER_CHANGES[change]
-    assert table_privileges(pg_admin, OWNER) == set(TABLE_PRIVILEGES)
+    assert table_privileges(pg_admin, OWNER) == set(server_table_privileges(pg_admin))
 
     with as_role(pg_admin, OWNER):
         error = refused(pg_admin, query)
@@ -652,6 +677,7 @@ TAMPERING = {
     "writer-insert-revoked": [f"REVOKE INSERT ON {TABLE} FROM {WRITER}"],
     "writer-update-granted": [f"GRANT UPDATE, DELETE, TRUNCATE ON {TABLE} TO {WRITER}"],
     "writer-column-update-granted": [f"GRANT UPDATE (actor) ON {TABLE} TO {WRITER}"],
+    "writer-trigger-granted": [f"GRANT TRIGGER ON {TABLE} TO {WRITER}"],
     "writer-maintain-granted": [f"GRANT MAINTAIN, TRIGGER ON {TABLE} TO {WRITER}"],
     "reader-insert-granted": [f"GRANT INSERT ON {TABLE} TO {READER}"],
     "reader-select-revoked": [
@@ -683,6 +709,11 @@ TAMPERING = {
 }
 
 
+# Tamperings that only exist from PostgreSQL 17 on: skipped with a reason below 17.
+NEEDS_MAINTAIN = frozenset({"writer-maintain-granted"})
+assert set(TAMPERING) >= NEEDS_MAINTAIN
+
+
 @pytest.mark.parametrize("tampering", TAMPERING)
 def test_replay_restores_privileges_and_triggers(
     pg_admin: PgConnection,
@@ -691,6 +722,11 @@ def test_replay_restores_privileges_and_triggers(
     pg_writer: PgConnection,
     tampering: str,
 ) -> None:
+    if tampering in NEEDS_MAINTAIN and not has_maintain(pg_admin):
+        pytest.skip(
+            f"{tampering}: MAINTAIN exists from PostgreSQL 17 on,"
+            f" server_version_num {server_version_num(pg_admin)}"
+        )
     insert_entry(pg_writer)
     reference = catalogue(pg_admin)
     run(pg_admin, TAMPERING[tampering])
