@@ -2,7 +2,7 @@
 
 References: D58 (V1 contract), D61 (this spec prevails over the long-term design of tracechain), D70 (meaning of V2), D72 (reduced foundations), D73 (no personal data), D76 (time per PR), D77 (documented limit). Decision IDs refer to `docs/technical-decisions.md`.
 
-This file is the V1 contract: goal, scope, entry format and the full list of test cases. Work is split into five specs, each in its own folder with its spec, plan and progress file. Each spec refers to this contract and does not copy it.
+This file is the V1 contract: goal, scope, entry format and the full list of test cases. Work is split into six specs, each in its own folder with its spec, plan and progress file. Each spec refers to this contract and does not copy it.
 
 | Spec | Contract sections | Test cases |
 | --- | --- | --- |
@@ -11,6 +11,7 @@ This file is the V1 contract: goal, scope, entry format and the full list of tes
 | `s03-storage-and-append` | B5, B6 | TC-07 to TC-11, TC-28 to TC-31 |
 | `s04-verify` | B7 | TC-12 to TC-20, TC-24, TC-25, TC-32, TC-33 |
 | `s05-example-and-docs` | B8, B9 | TC-21, TC-23 |
+| `s06-no-content` | B4 (proof) | TC-34 |
 
 ## Goal
 
@@ -171,11 +172,12 @@ Each test case is automated unless stated otherwise.
 | TC-31 | 8 parallel processes, some killed at random: no gap, no fork, `verify` returns 0 |
 | TC-32 | `verify` over 100,000 entries in CI: constant memory (streamed read, no full load) and duration reported in the test report |
 | TC-33 | Trigger disabled (`ALTER TABLE ... DISABLE TRIGGER`), trigger dropped, or UPDATE granted to the writer role: `verify` returns 1 with `PROTECTION_MISSING`, even if the chain is intact |
+| TC-34 | **No content in the trace**: a fictional agent holds a fictional prompt (name, email, IBAN, free sentence) and writes the 5-step trace of B8; the test reads every column of every row and the output of verify, and fails if it finds the prompt, a fragment of more than 3 characters, or their SHA-256 (D04, D73) |
 
 ## Done when
 
 - The D58 criterion is met: a row altered in the database is detected by `tracechain verify` (TC-13 to TC-16).
-- TC-01 to TC-33 pass, CI is green, ruff and mypy in strict mode (D84) report no error.
+- TC-01 to TC-34 pass, CI is green, ruff and mypy in strict mode (D84) report no error.
 - Each PR states Claude Code's time and Victor's time (D76).
 - The version tag is set on `main`.
 
