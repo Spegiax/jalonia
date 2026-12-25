@@ -4,6 +4,12 @@ Jalonia is a personal security project for AI deployment: 5 independent bricks (
 
 Victor validates every plan and merges every PR. When in doubt, stop and ask Victor. Never decide a functional choice.
 
+## Principle documents
+
+Read `docs/PRODUCT.md`, `docs/DESIGN.md` and `docs/SECURITY.md` before any design or implementation work: plan, spec, code, test or review. They describe the long-term target; the current phase and the contract of the version prevail for what is built now (D61).
+
+If a plan, a spec, a decision or a request contradicts one of them, stop and report the contradiction to Victor, quoting both texts. Never work around it, never pick one side silently, and never edit a principle document to remove the contradiction without Victor's approval.
+
 ## Current phase
 
 tracechain V1 only (D56, D58). Contract: `docs/specs/tracechain/contract-v1.md`, split into five specs `s01` to `s05` in the same folder. Status of every spec: `docs/specs/README.md`. Every other idea goes to `docs/deferred.md`, with no design work until V1 is released.
@@ -51,12 +57,14 @@ Tests that prove an integrity or security property run against the real PostgreS
 | Choices made by the orchestration (D95) | `docs/specs/<brick>/sNN-<name>/review.md` |
 | Status of all specs | `docs/specs/README.md` |
 | Decision log (replaces ADRs) | `docs/technical-decisions.md` |
-| Architecture | `docs/architecture.md` |
-| Threat model | `docs/threat-model.md` |
+| Product, design and security principles (read first) | `docs/PRODUCT.md`, `docs/DESIGN.md`, `docs/SECURITY.md` |
+| Architecture | `docs/DESIGN.md` |
+| Threat model, what each brick implements | `docs/threat-model.md` (long-term model: `docs/SECURITY.md`) |
 | Compliance | `docs/compliance.md` |
 | Deferred ideas (V2 list) | `docs/deferred.md` |
 | Known errors | `.claude/ERRORS.md` (starts empty; no agent edits it, the orchestration does after Victor's approval) |
 | Sub-agents | `.claude/agents/` |
+| Verification skills (one per brick with code, plus integration) | `.claude/skills/verify-<brick>/SKILL.md`, `.claude/skills/verify-integration/SKILL.md` |
 | French documentation | `docs/fr/` |
 
 ## Languages
