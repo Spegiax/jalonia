@@ -46,7 +46,9 @@ testpaths = ["packages", "tests"]
 pythonpath = ["scripts"]
 # --import-mode=importlib: test folders have no __init__.py; keep test file names unique.
 # Never --showlocals or -l: they print variable values, which may hold secrets.
-addopts = "--strict-markers --strict-config -ra --import-mode=importlib"
+# --tb=short: the long style prints the arguments of every frame, such as a conninfo
+# holding the password of a test login.
+addopts = "--strict-markers --strict-config -ra --import-mode=importlib --tb=short"
 xfail_strict = true
 markers = [
     "slow: slow tests (concurrency, kills, restarts, 100,000 entries)",

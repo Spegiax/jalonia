@@ -7,10 +7,14 @@ error and its text. ``pg_dsn`` hands out a ``RedactedDsn``, never the raw string
 because pytest prints the arguments of any failing test or fixture.
 """
 
+import json
 import os
 import secrets
+import subprocess
+import sys
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import NoReturn, final
 
 import psycopg
@@ -24,6 +28,7 @@ from jalonia.tracechain import (
     schema_sql,
 )
 from psycopg import sql
+from psycopg.abc import Params, Query
 from psycopg.conninfo import make_conninfo
 
 DSN_VARIABLE = "TRACECHAIN_TEST_DSN"
@@ -39,6 +44,7 @@ DB_FIXTURES = frozenset(
         "chain_check",
         "chain_check_on",
         "writer_journal",
+        "tamper",
     }
 )
 CONNECT_TIMEOUT_SECONDS = 5
@@ -391,3 +397,206 @@ def chain_check(pg_admin: PgConnection) -> Callable[[], int]:
 def chain_check_on() -> Callable[[PgConnection], int]:
     """``check_chain`` over a connection of the test, for after a server restart."""
     return check_chain
+
+
+# Command fixtures (s04, ST3).
+COMMAND_DSN_VARIABLE = "TRACECHAIN_DSN"
+COMMAND_TIMEOUT_SECONDS = 120
+# The three triggers that refuse UPDATE, DELETE and TRUNCATE (s03, D88).
+PROTECTION_TRIGGERS = (
+    "tracechain_entries_no_update",
+    "tracechain_entries_no_delete",
+    "tracechain_entries_no_truncate",
+)
+_ENTRIES_TABLE = sql.SQL("tracechain.tracechain_entries")
+
+RunVerify = Callable[[RedactedDsn | str | None], subprocess.CompletedProcess[str]]
+Tamper = Callable[[Query, Params], int]
+
+
+def _command_path() -> Path:
+    """The installed ``tracechain`` command next to ``sys.executable``, or a failure."""
+    command = Path(sys.executable).parent / "tracechain"
+    if not command.is_file() or not os.access(command, os.X_OK):
+        pytest.fail(
+            "the tracechain command is not installed next to the interpreter"
+            " (run uv sync)",
+            pytrace=False,
+        )
+    return command
+
+
+@pytest.fixture
+def run_verify() -> RunVerify:
+    """Run ``tracechain verify`` as a separate process; return the completed process.
+
+    The environment holds only ``TRACECHAIN_DSN`` (left out when ``dsn`` is ``None``),
+    ``PATH`` and ``HOME``, so no ``PG*`` variable of the test run reaches libpq. The
+    DSN is passed in the environment, never on the command line (D106). A run longer
+    than 120 s fails the test.
+    """
+    command = _command_path()
+
+    def run(dsn: RedactedDsn | str | None) -> subprocess.CompletedProcess[str]:
+        environment = {
+            name: os.environ[name] for name in ("PATH", "HOME") if name in os.environ
+        }
+        if dsn is not None:
+            environment[COMMAND_DSN_VARIABLE] = (
+                dsn.reveal() if isinstance(dsn, RedactedDsn) else dsn
+            )
+        try:
+            # S603: the command is the installed tracechain script with a fixed
+            # argument; the DSN goes through the environment only.
+            return subprocess.run(  # noqa: S603
+                [str(command), "verify"],
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=COMMAND_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail(
+                f"tracechain verify ran longer than {COMMAND_TIMEOUT_SECONDS} s",
+                pytrace=False,
+            )
+
+    return run
+
+
+# Output of the command (review.md R5, V7): one JSON object on one line.
+JsonLine = Callable[[str, dict[str, object] | None], dict[str, object]]
+_JSON_LINE_SEPARATORS = (",", ":")
+
+
+class _Pairs(list[tuple[str, object]]):
+    """The members of a JSON object in their order, duplicates kept."""
+
+
+def _reject_constant(name: str) -> NoReturn:
+    pytest.fail(f"the output holds the JSON constant {name}", pytrace=False)
+
+
+def json_line_of(text: str, expected: dict[str, object] | None) -> dict[str, object]:
+    """The JSON object of a command output; fails unless it has the V1 form.
+
+    ``text`` must be exactly one line ending with a newline, printable ASCII only (so
+    no raw control or non-ASCII character), holding one JSON object written in the
+    compact form (no space between tokens), with distinct keys and values that are
+    text, integers (never booleans) or ``null``. With ``expected``, the keys must come
+    in its order and every value must be equal and of the same type (``1`` and
+    ``True`` differ). Format failures use fixed messages: the output is not repeated.
+    """
+    if type(text) is not str:
+        pytest.fail("the output is not text", pytrace=False)
+    if not text.endswith("\n") or text.count("\n") != 1:
+        pytest.fail("the output is not exactly one line", pytrace=False)
+    line = text.removesuffix("\n")
+    if any(not " " <= char <= "~" for char in line):
+        pytest.fail("the output holds a non-printable ASCII character", pytrace=False)
+    value: object = None
+    try:
+        value = json.loads(
+            line, object_pairs_hook=_Pairs, parse_constant=_reject_constant
+        )
+    except json.JSONDecodeError:
+        value = None
+    # Failed after the except block: the decoding error is not chained to it.
+    if value is None:
+        pytest.fail("the output is not valid JSON", pytrace=False)
+    if type(value) is not _Pairs:
+        pytest.fail("the output is not one JSON object", pytrace=False)
+    keys = [key for key, _ in value]
+    if len(set(keys)) != len(keys):
+        pytest.fail("the output repeats a key", pytrace=False)
+    for _, item in value:
+        if item is not None and type(item) not in (str, int):
+            pytest.fail("the output holds a value of another type", pytrace=False)
+    fields = dict(value)
+    compact = json.dumps(fields, ensure_ascii=True, separators=_JSON_LINE_SEPARATORS)
+    if compact != line:
+        pytest.fail("the output is not in the compact form", pytrace=False)
+    if expected is not None:
+        assert [(key, type(item).__name__, item) for key, item in value] == [
+            (key, type(item).__name__, item) for key, item in expected.items()
+        ]
+    return fields
+
+
+@pytest.fixture
+def json_line() -> JsonLine:
+    """``json_line_of``, for the tests that read the output of the command."""
+    return json_line_of
+
+
+def trigger_modes(conn: PgConnection) -> dict[str, str]:
+    """``tgenabled`` of each non-internal trigger of the entries table, by name."""
+    rows = conn.execute(
+        "SELECT t.tgname, t.tgenabled FROM pg_catalog.pg_trigger AS t"
+        " WHERE t.tgrelid = 'tracechain.tracechain_entries'::pg_catalog.regclass"
+        " AND NOT t.tgisinternal"
+    ).fetchall()
+    return {str(name): str(mode) for name, mode in rows}
+
+
+@pytest.fixture
+def tamper(pg_admin: PgConnection) -> Tamper:
+    """Change stored entries as superuser, the protections restored afterwards.
+
+    ``tamper(query, params)`` runs in one transaction: ``DISABLE TRIGGER`` on the three
+    protection triggers, ``query`` with ``params``, ``ENABLE ALWAYS TRIGGER`` on the
+    three. Then the three must be in mode ``A`` again, or the test fails: without the
+    restore, ``verify`` would stop at ``PROTECTION_MISSING`` and never read the chain.
+    Returns the row count of ``query``. A statement that changes no row fails the test
+    and the transaction is rolled back, so a tamper that tampers nothing never passes.
+    """
+
+    def run(query: Query, params: Params) -> int:
+        with pg_admin.transaction():
+            for name in PROTECTION_TRIGGERS:
+                pg_admin.execute(
+                    sql.SQL("ALTER TABLE {} DISABLE TRIGGER {}").format(
+                        _ENTRIES_TABLE, sql.Identifier(name)
+                    )
+                )
+            changed = pg_admin.execute(query, params).rowcount
+            if changed == 0:
+                pytest.fail("the tamper statement changed no row", pytrace=False)
+            for name in PROTECTION_TRIGGERS:
+                pg_admin.execute(
+                    sql.SQL("ALTER TABLE {} ENABLE ALWAYS TRIGGER {}").format(
+                        _ENTRIES_TABLE, sql.Identifier(name)
+                    )
+                )
+        modes = trigger_modes(pg_admin)
+        if {name: modes.get(name) for name in PROTECTION_TRIGGERS} != dict.fromkeys(
+            PROTECTION_TRIGGERS, "A"
+        ):
+            pytest.fail("the protection triggers were not restored", pytrace=False)
+        return changed
+
+    return run
+
+
+VERIFY_DURATION_PROPERTY = "verify_100000_duration_s"
+
+
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    """Print the duration of ``verify`` over 100,000 entries recorded by TC-32.
+
+    Read from the ``user_properties`` of the call reports, passed or failed. Only the
+    test id and the number are printed.
+    """
+    lines = [
+        f"{report.nodeid}: {value} s"
+        for outcome in ("passed", "failed")
+        for report in terminalreporter.stats.get(outcome, [])
+        if getattr(report, "when", None) == "call"
+        for name, value in getattr(report, "user_properties", [])
+        if name == VERIFY_DURATION_PROPERTY
+    ]
+    if lines:
+        terminalreporter.section("TC-32 verify duration at 100,000 entries")
+        for line in lines:
+            terminalreporter.write_line(line)

@@ -19,6 +19,7 @@ import os
 import queue
 import random
 import signal
+import subprocess
 import sys
 import time
 import warnings
@@ -38,6 +39,7 @@ from psycopg.conninfo import make_conninfo
 
 PgConnection = psycopg.Connection[tuple[object, ...]]
 ChainCheck = Callable[[], int]
+Completed = subprocess.CompletedProcess[str]
 
 
 class Dsn(Protocol):
@@ -49,6 +51,12 @@ class TracechainDsns(Protocol):
 
     @property
     def writer(self) -> Dsn: ...
+    @property
+    def reader(self) -> Dsn: ...
+
+
+RunVerify = Callable[[Dsn | str | None], Completed]
+JsonLine = Callable[[str, dict[str, object] | None], dict[str, object]]
 
 
 pytestmark = [pytest.mark.db, pytest.mark.slow]
@@ -279,6 +287,31 @@ TC08_APPENDS_EACH = 250
 TC08_DEADLINE_S = 180
 
 
+def assert_verify_ok(
+    json_line: JsonLine, completed: Completed, conn: PgConnection, expected_entries: int
+) -> None:
+    """The command found a valid log of ``expected_entries``, ending at the last row.
+
+    The last ``entry_hash`` is read as superuser, so the line is compared in full.
+    """
+    row = conn.execute(
+        "SELECT entry_hash FROM tracechain.tracechain_entries WHERE seq = %s",
+        (expected_entries,),
+    ).fetchone()
+    assert row is not None
+    json_line(
+        completed.stdout,
+        {
+            "result": "ok",
+            "entries": expected_entries,
+            "last_seq": expected_entries,
+            "last_entry_hash": row[0],
+        },
+    )
+    assert completed.stderr == ""
+    assert completed.returncode == 0
+
+
 def collect_reports(
     results: Queue[tuple[str, str, object]],
     processes: list[SpawnProcess],
@@ -302,6 +335,8 @@ def test_tc08_parallel_appends_have_no_gap_and_no_duplicate(
     pg_tracechain: TracechainDsns,
     pg_admin: PgConnection,
     chain_check: ChainCheck,
+    run_verify: RunVerify,
+    json_line: JsonLine,
 ) -> None:
     barrier = spawn_context.Barrier(TC08_WRITERS)
     results: Queue[tuple[str, str, object]] = spawn_context.Queue()
@@ -354,6 +389,8 @@ def test_tc08_parallel_appends_have_no_gap_and_no_duplicate(
     assert switches >= 10 * TC08_WRITERS, f"appends barely interleaved ({switches})"
     assert scalar(pg_admin, COUNT_ROWS) == total
     assert chain_check() == total
+    # s04: the command, run as the reader, also finds the chain valid (R7).
+    assert_verify_ok(json_line, run_verify(pg_tracechain.reader), pg_admin, total)
 
 
 # TC-28.
@@ -380,6 +417,8 @@ def test_tc28_writer_killed_inside_an_append_writes_nothing(
     pg_admin: PgConnection,
     writer_journal: Journal,
     chain_check: ChainCheck,
+    run_verify: RunVerify,
+    json_line: JsonLine,
     record_property: Callable[[str, object], None],
 ) -> None:
     """The child is killed while its backend holds the lock and sleeps in the trigger.
@@ -468,6 +507,10 @@ def test_tc28_writer_killed_inside_an_append_writes_nothing(
     )
     assert entry.seq == TC28_BEFORE + 1
     assert chain_check() == TC28_BEFORE + 1
+    # s04: the command, run as the reader, also finds the chain valid (R7).
+    assert_verify_ok(
+        json_line, run_verify(pg_tracechain.reader), pg_admin, TC28_BEFORE + 1
+    )
 
 
 # TC-31.
@@ -523,6 +566,8 @@ def test_tc31_writers_killed_at_random_leave_no_gap_and_no_fork(
     pg_tracechain: TracechainDsns,
     pg_admin: PgConnection,
     chain_check: ChainCheck,
+    run_verify: RunVerify,
+    json_line: JsonLine,
     record_property: Callable[[str, object], None],
 ) -> None:
     """8 writers in a loop, killed at random by ``SIGKILL`` and replaced.
@@ -637,6 +682,8 @@ def test_tc31_writers_killed_at_random_leave_no_gap_and_no_fork(
     total = scalar(pg_admin, COUNT_ROWS)
     assert total >= TC31_TARGET_APPENDS
     assert chain_check() == total
+    # s04: the command, run as the reader, also finds the chain valid (R7).
+    assert_verify_ok(json_line, run_verify(pg_tracechain.reader), pg_admin, total)
     # Per writer, the numbers written run 1 to m with no hole: nothing acknowledged
     # was lost, and no append was written twice.
     rows = pg_admin.execute(
