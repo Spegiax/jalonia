@@ -1,6 +1,6 @@
 # CI - database jobs on PostgreSQL 16, 17 and 18 - plan
 
-Task start (UTC, D76): .
+Task start (UTC, D76): 2026-12-25T08:55:21Z.
 Branch: `chore/ci-postgres-versions`, from `develop`. PR to `develop`, no merge.
 
 ## Source of the task
