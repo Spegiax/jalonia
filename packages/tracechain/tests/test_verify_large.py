@@ -10,7 +10,10 @@ chain, and measured again. Two memory measures, each compared between the two si
 (b) the ``tracechain verify`` command in a subprocess, its peak RSS read with
     ``os.wait4``: catches a client-side cursor, whose whole result libpq holds in C
     memory that ``tracemalloc`` does not see. Peak at 100,000 below 1.5 times the peak
-    at 10,000.
+    at 10,000. The command is spawned by ``rss_launcher.py``, itself started by the
+    test: on Linux ``ru_maxrss`` keeps the peak of the image a process had before
+    ``execve``, so a command spawned by the test process would carry the memory of
+    the test process, which grows with the rows it wrote.
 
 The duration of the command at 100,000 goes to the test report (``record_property``)
 and to a line of the terminal summary (hook in conftest.py). All values are fictional.
@@ -18,10 +21,10 @@ and to a line of the terminal summary (hook in conftest.py). All values are fict
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
-import time
 import tracemalloc
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -56,7 +59,7 @@ LARGE = 100_000
 MAX_RATIO = 1.5
 MAX_TRACED_PEAK_BYTES = 32 * 1024 * 1024
 COMMAND_TIMEOUT_S = 120.0
-POLL_INTERVAL_S = 0.01
+LAUNCHER = Path(__file__).with_name("rss_launcher.py")
 DURATION_PROPERTY = "verify_100000_duration_s"
 
 COLUMNS = (*HASHED_FIELDS, "entry_hash")
@@ -176,50 +179,102 @@ class CommandRun:
         self.duration = duration
 
 
+def parse_launcher_result(raw: bytes) -> tuple[int, int, float]:
+    """Wait status, raw ``ru_maxrss`` and duration from the line of the launcher.
+
+    Anything but one ASCII line of three well-formed values in range fails the test.
+    """
+    try:
+        text = raw.decode("ascii")
+        fields = text.split(" ")
+        if not text.endswith("\n") or text.count("\n") != 1 or len(fields) != 3:
+            raise ValueError
+        status = int(fields[0])
+        ru_maxrss = int(fields[1])
+        duration = float(fields[2])
+    except ValueError:
+        pytest.fail(
+            f"the RSS launcher wrote a malformed result ({len(raw)} bytes)",
+            pytrace=False,
+        )
+    if ru_maxrss <= 0 or not 0.0 <= duration <= COMMAND_TIMEOUT_S:
+        pytest.fail(
+            f"the RSS launcher wrote values out of range: ru_maxrss {ru_maxrss},"
+            f" duration {duration!r}",
+            pytrace=False,
+        )
+    return status, ru_maxrss, duration
+
+
+def launch(argv: list[str], environment: dict[str, str]) -> CommandRun:
+    """Run ``argv`` through ``rss_launcher.py``: code, output, peak RSS, duration.
+
+    The launcher is a fresh interpreter (``-I -S``) that spawns the command and reaps
+    it with ``os.wait4``; the test process never is the parent of the command, so its
+    own memory stays out of ``ru_maxrss`` (module docstring, review.md R9). Output
+    goes to temporary files, so no pipe can fill up and block the command. A run
+    longer than 120 s is killed with its process group and fails the test; so does a
+    launcher that fails or writes no well-formed result.
+    """
+    if not LAUNCHER.is_file():
+        pytest.fail(f"the RSS launcher {LAUNCHER.name} is missing", pytrace=False)
+    with (
+        tempfile.TemporaryDirectory() as workdir,
+        tempfile.TemporaryFile() as out,
+        tempfile.TemporaryFile() as err,
+    ):
+        result_path = Path(workdir) / "result"
+        # S603: the interpreter of the tests, the launcher of this folder, a path of
+        # a fresh temporary folder and a command chosen by this file; a DSN goes
+        # through the environment only.
+        launcher = subprocess.Popen(  # noqa: S603
+            [sys.executable, "-I", "-S", str(LAUNCHER), str(result_path), *argv],
+            env=environment,
+            stdout=out,
+            stderr=err,
+            start_new_session=True,
+        )
+        try:
+            launcher_code = launcher.wait(timeout=COMMAND_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            os.killpg(launcher.pid, signal.SIGKILL)
+            launcher.wait()
+            pytest.fail(
+                f"the command ran longer than {COMMAND_TIMEOUT_S:.0f} s",
+                pytrace=False,
+            )
+        if launcher_code != 0:
+            pytest.fail(
+                f"the RSS launcher exited {launcher_code}: no measure", pytrace=False
+            )
+        if not result_path.is_file():
+            pytest.fail("the RSS launcher wrote no result", pytrace=False)
+        status, ru_maxrss, duration = parse_launcher_result(result_path.read_bytes())
+        out.seek(0)
+        err.seek(0)
+        stdout = out.read().decode("utf-8", errors="replace")
+        stderr = err.read().decode("utf-8", errors="replace")
+    return CommandRun(
+        os.waitstatus_to_exitcode(status),
+        stdout,
+        stderr,
+        max_rss_bytes(ru_maxrss),
+        duration,
+    )
+
+
 def run_command(dsn: Dsn) -> CommandRun:
-    """Run ``tracechain verify`` and reap it with ``os.wait4`` for its peak RSS.
+    """Run ``tracechain verify`` through the launcher for its peak RSS.
 
     Same environment as the ``run_verify`` fixture: ``TRACECHAIN_DSN``, ``PATH`` and
-    ``HOME`` only. Output goes to temporary files, so no pipe can fill up and block
-    the child. A run longer than 120 s is killed and fails the test.
+    ``HOME`` only.
     """
     command = _command_path()
     environment = {
         name: os.environ[name] for name in ("PATH", "HOME") if name in os.environ
     }
     environment["TRACECHAIN_DSN"] = dsn.reveal()
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        started = time.monotonic()
-        # S603: the installed tracechain script with a fixed argument; the DSN goes
-        # through the environment only.
-        process = subprocess.Popen(  # noqa: S603
-            [str(command), "verify"], env=environment, stdout=out, stderr=err
-        )
-        deadline = started + COMMAND_TIMEOUT_S
-        while True:
-            pid, status, usage = os.wait4(process.pid, os.WNOHANG)
-            if pid != 0:
-                break
-            if time.monotonic() > deadline:
-                process.kill()
-                os.wait4(process.pid, 0)
-                process.returncode = -9
-                pytest.fail(
-                    f"tracechain verify ran longer than {COMMAND_TIMEOUT_S:.0f} s",
-                    pytrace=False,
-                )
-            time.sleep(POLL_INTERVAL_S)
-        duration = time.monotonic() - started
-        returncode = os.waitstatus_to_exitcode(status)
-        # Reaped here, not by Popen: tell it, so it does not wait again.
-        process.returncode = returncode
-        out.seek(0)
-        err.seek(0)
-        stdout = out.read().decode("utf-8", errors="replace")
-        stderr = err.read().decode("utf-8", errors="replace")
-    return CommandRun(
-        returncode, stdout, stderr, max_rss_bytes(usage.ru_maxrss), duration
-    )
+    return launch([str(command), "verify"], environment)
 
 
 def assert_command_ok(run: CommandRun, count: int, last_hash: str) -> None:
@@ -275,3 +330,99 @@ def test_tc32_verify_100000_entries_in_constant_memory(
     assert large_run.rss < MAX_RATIO * small_run.rss, (
         f"(b) peak RSS grew: {small_run.rss} B at {SMALL}, {large_run.rss} B at {LARGE}"
     )
+
+
+# The launcher itself (review.md R9).
+
+PARENT_BALLAST_BYTES = 256 * 1024 * 1024
+MAX_SMALL_COMMAND_RSS_BYTES = 64 * 1024 * 1024
+
+
+def test_launcher_measure_leaves_out_the_memory_of_the_test_process() -> None:
+    """The CI failure of TC-32 (b): a command spawned by a large process.
+
+    The test process holds 256 MiB written page by page, then measures a bare
+    interpreter through the launcher: the figure stays far below the ballast. Spawned
+    from the test process itself, the Linux figure would include the ballast.
+    """
+    ballast = b"\x01" * PARENT_BALLAST_BYTES
+    run = launch([sys.executable, "-I", "-S", "-c", "pass"], {})
+    assert ballast[-1] == 1
+    assert (run.returncode, run.stdout, run.stderr) == (0, "", "")
+    assert 0 < run.rss < MAX_SMALL_COMMAND_RSS_BYTES, f"peak RSS {run.rss} B"
+
+
+def test_launcher_reports_the_exit_code_of_the_command() -> None:
+    run = launch([sys.executable, "-I", "-S", "-c", "raise SystemExit(3)"], {})
+    assert (run.returncode, run.stdout, run.stderr) == (3, "", "")
+
+
+def test_launcher_without_a_command_writes_no_result(tmp_path: Path) -> None:
+    result_path = tmp_path / "result"
+    # S603: the interpreter of the tests and the launcher of this folder.
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-I", "-S", str(LAUNCHER), str(result_path)],
+        capture_output=True,
+        check=False,
+        env={},
+    )
+    assert done.returncode == 2
+    assert done.stderr == b"usage: rss_launcher.py RESULT COMMAND [ARG...]\n"
+    assert not result_path.exists()
+
+
+def test_launcher_never_overwrites_a_result(tmp_path: Path) -> None:
+    result_path = tmp_path / "result"
+    result_path.write_bytes(b"0 1 0.5\n")
+    # S603: the interpreter of the tests and the launcher of this folder.
+    done = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            str(LAUNCHER),
+            str(result_path),
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            "pass",
+        ],
+        capture_output=True,
+        check=False,
+        env={},
+    )
+    assert done.returncode != 0
+    assert b"FileExistsError" in done.stderr
+    assert result_path.read_bytes() == b"0 1 0.5\n"
+
+
+def test_launcher_result_well_formed_is_read() -> None:
+    assert parse_launcher_result(b"768 4096 3.25\n") == (768, 4096, 3.25)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"",
+        b"\n",
+        b"0 4096 3.25",
+        b"0 4096\n",
+        b"0 4096 3.25 1\n",
+        b"0  4096 3.25\n",
+        b"0 4096 3.25\n0 4096 3.25\n",
+        b"zero 4096 3.25\n",
+        b"0 4096.0 3.25\n",
+        b"0 4096 soon\n",
+        b"0 4096 3.25\xff\n",
+        b"0 0 3.25\n",
+        b"0 -4096 3.25\n",
+        b"0 4096 -0.5\n",
+        b"0 4096 nan\n",
+        b"0 4096 inf\n",
+        b"0 4096 121.0\n",
+    ],
+)
+def test_launcher_result_malformed_or_out_of_range_fails(raw: bytes) -> None:
+    with pytest.raises(pytest.fail.Exception, match="the RSS launcher wrote"):
+        parse_launcher_result(raw)

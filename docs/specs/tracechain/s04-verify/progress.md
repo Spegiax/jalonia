@@ -11,6 +11,7 @@ Task start (UTC): 2026-12-24T21:19:03Z. PR opened (UTC): 2026-12-24T23:22:55Z.
 | ST4 - Tampering tests | Critical | Done | 6ca7f3f |
 | ST5 - s03 scenarios with verify, TC-32 | Critical | Done; the two TC-32 mutations were not run at the ST5 commit (review.md V1), they were run with the review fixes (below) | a255b16 |
 | Review fixes (security review A to F and second pass, code review G) | Critical | Done | 505112e, 5ce22cc |
+| CI fix: TC-32 (b) measured through `tests/rss_launcher.py` (review.md R9) | Critical | Done | - |
 
 ## Mutation checks
 
@@ -38,8 +39,15 @@ One line per mutation: subtask, mutation made by hand, test that failed.
 - Review D: privilege part of the member roles check removed: `test_reader_login_member_of_a_writing_role_is_refused[writer-set-without-inherit]` and `[pg-write-all-data-without-inherit-or-set]` failed; superuser part removed: `[superuser-role-set-without-inherit]` failed.
 - ST5 (run with the review fixes): rows read by `fetchall`: `test_tc32_verify_100000_entries_in_constant_memory` failed on (a), traced peak 10,801,698 B at 10,000 and 110,990,908 B at 100,000. Client-side cursor iterated row by row: the same test failed on (b), peak RSS 43,945,984 B at 10,000 and 91,406,336 B at 100,000 ((a) passed, as the plan expects).
 - Second security pass: ownership check removed (owner of the table and of the schema never compared): `test_tc33_missing_protection_is_reported[table-owned-by-a-writer-login]` and `[schema-owned-by-a-writer-login]` failed (`verify` returned `Valid`). `WrongObjectType` handler of the lock removed: `[table-replaced-by-a-sequence]` and `[table-replaced-by-an-index]` failed with `VerifyError` step `protections`, `WrongObjectType` (exit 2 instead of 1).
+- CI fix (run on macOS with the launcher of R9, 2026-12-25): client-side cursor iterated row by row: `test_tc32_verify_100000_entries_in_constant_memory` failed on (b), peak RSS 43,982,848 B at 10,000 and 91,529,216 B at 100,000. Not run on Linux (no Linux run, see TC-32 measures).
 - Every mutation was made on a copy and `_verify.py` was restored from it after each run (checked identical).
 
 ## TC-32 measures
 
 One local run on macOS (Docker PostgreSQL), 2026-12-24: command over 100,000 entries in 3.69 s (0.64 s at 10,000); traced peak of `verify()` 1,923,208 B at 10,000 and 1,927,438 B at 100,000; peak RSS of the command 41,844,736 B at 10,000 and 43,020,288 B at 100,000. The CI (Linux) duration goes in the PR.
+
+CI run of PR #8 (Linux), measure (b) spawned by the test process: failed, peak RSS 93,310,976 B at 10,000 and 251,187,200 B at 100,000, while (a) passed. Cause: on Linux `ru_maxrss` keeps the peak of the memory image a process had before `execve`, here the copy of the test process, which grows with the rows it wrote. Since then (b) spawns the command through `tests/rss_launcher.py` (review.md R9).
+
+Local run on macOS with the launcher, 2026-12-25: command over 100,000 entries in 3.12 s (0.59 s at 10,000); traced peak 1,926,008 B at 10,000 and 1,931,289 B at 100,000; peak RSS of the command 43,335,680 B at 10,000 and 43,016,192 B at 100,000 (ratio 0.99; with the client-side cursor mutation 2.08). On macOS the figures match those spawned by the test process: the kernel there does not keep the peak across `execve`.
+
+Linux: the slow test was not run on Linux locally (no Linux image with Python 3.14 on this machine; getting one is a download). The kernel behaviour was checked in a Linux container (kernel 7.0.14-linuxkit, perl of the local PostgreSQL image, no network): a 300 MiB parent spawning `true` read a child `ru_maxrss` of 309,688 kB, while a fresh launcher spawned by that parent read 2,624 kB for its own child. `test_launcher_measure_leaves_out_the_memory_of_the_test_process` holds that case for the CI: 256 MiB in the test process, a bare interpreter measured through the launcher must stay below 64 MiB.
