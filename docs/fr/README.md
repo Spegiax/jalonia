@@ -20,6 +20,8 @@ Projet personnel. Tous droits réservés. Travail en cours, pas prêt pour la pr
 
 Jalonia est un projet personnel de sécurité pour le déploiement de l'IA : cinq briques indépendantes (tracechain, pseudonymizer, egress-guard, tool-guard, token-broker) et deux bibliothèques (tool-kit, entry-kit), publiées sous le préfixe `jalonia-`. Chaque brique est un paquet sous `packages/<brick>/`, installable seul, dans l'espace de noms `jalonia` (`from jalonia import tracechain`). Seule tracechain V1 existe aujourd'hui, dans `packages/tracechain/`.
 
+Installée seule (`pip install jalonia-tracechain`), tracechain dépend de `psycopg` sans extra d'implémentation, comme psycopg le recommande pour une bibliothèque : l'import a alors besoin de la bibliothèque cliente libpq du système (par exemple `libpq5` sous Debian), ou installez `psycopg[binary]` à côté. Le dépôt n'en a pas besoin : `uv sync` installe `psycopg[binary]` avec les outils de développement.
+
 ## Démarrage rapide : l'exemple du faux agent
 
 Nécessite Docker, [uv](https://docs.astral.sh/uv/) et un shell, depuis la racine du dépôt.
