@@ -6,7 +6,7 @@ Jalonia part du principe que toute brique peut être compromise : aucune brique 
 
 ## tracechain V1
 
-Références : contrat `docs/specs/tracechain/contract-v1.md` (B5 à B9, cas de test TC-01 à TC-33), décisions dans `docs/technical-decisions.md` (Dnn). Chaque « détecté » ci-dessous nomme le cas de test qui le prouve ; les tests s'exécutent contre un vrai PostgreSQL.
+Références : contrat `docs/specs/tracechain/contract-v1.md` (B5 à B9, cas de test TC-01 à TC-33), décisions dans `docs/technical-decisions.md` (Dnn). Chaque « détecté » ci-dessous nomme le cas de test qui le prouve, ou indique qu'aucun test dédié n'existe ; les tests s'exécutent contre un vrai PostgreSQL.
 
 ### Ce que la V1 prouve, et sa limite (B9)
 
@@ -23,7 +23,7 @@ Le `entry_hash` affiché par `verify` permet à un utilisateur de noter à la ma
 
 | Actif | Protégé par |
 | --- | --- |
-| Intégrité des entrées stockées : aucune entrée modifiée, retirée ou insérée avant la dernière sans que cela soit détecté | Chaîne de hashs (B2), déclencheurs d'ajout seul et rôles (B6), `verify` (B7) |
+| Intégrité des entrées stockées : aucune entrée modifiée, retirée ou insérée avant la dernière sans que cela soit détecté, sauf si chaque hash suivant est recalculé (B9) | Chaîne de hashs (B2), déclencheurs d'ajout seul et rôles (B6), `verify` (B7) |
 | Ordre et continuité de la chaîne : aucun trou, aucune bifurcation en cas d'écritures concurrentes | Verrou consultatif à chaque ajout, clé primaire sur `seq`, `entry_hash` unique (B5, B6 ; TC-08, TC-28, TC-29, TC-31) |
 | Absence de contenu et de valeurs personnelles dans le journal | Format 1 : listes fermées, liste d'autorisation pour `attrs`, texte limité à des identifiants, forme de `actor` (B1, B3, B4, D73, D87 ; TC-03 à TC-06, TC-26) |
 | Secrets : chaînes de connexion et mots de passe | Jamais dans une erreur, une ligne de journal technique ou une sortie (règle 7) ; `TRACECHAIN_DSN` lue dans l'environnement uniquement (D106) |
@@ -65,7 +65,7 @@ Deux rédacteurs simultanés ne créent jamais de trou ni de bifurcation (TC-08,
 | Peut faire | Détecté par `verify` | Non détecté |
 | --- | --- | --- |
 | Désactiver, supprimer ou affaiblir un déclencheur (mode `D`, `O` ou `R`, autre définition, autre fonction), accorder UPDATE, DELETE, TRUNCATE ou davantage au rôle d'écriture ou INSERT au rôle de lecture, remplacer la fonction du déclencheur, activer la sécurité au niveau des lignes, ajouter une règle ou un autre déclencheur, attacher une table parente ou enfant, donner à `tracechain_owner` une connexion ou un membre | `PROTECTION_MISSING`, code de sortie 1, même si la chaîne est intacte (TC-33), **si le changement est toujours en place quand `verify` s'exécute** | Le contrôle des protections ne vaut qu'au moment où `verify` s'exécute : « désactiver, falsifier, réactiver » ne laisse aucune trace dans les protections. Les valeurs modifiées sont tout de même détectées par la chaîne (lignes suivantes) |
-| Modifier une ligne (déclencheurs contournés), n'importe quelle colonne, première ou dernière entrée comprise | `HASH_MISMATCH` à ce `seq` (TC-13, TC-24) | - |
+| Modifier une ligne (déclencheurs contournés), n'importe quelle colonne, première ou dernière entrée comprise | Détecté et désigné (TC-13, TC-24) : `HASH_MISMATCH` à ce `seq` pour un champ de données ou `entry_hash` ; `UNKNOWN_FORMAT` à ce `seq` quand `format_version` est modifié, `SEQ_GAP` au `seq` suivant quand `seq` est modifié, `BROKEN_LINK` à ce `seq` quand `prev_hash` est modifié | - |
 | Modifier une ligne et recalculer son propre hash | `BROKEN_LINK` au `seq` suivant (TC-14) | Non détecté s'il s'agit de la dernière entrée : c'est une réécriture de la fin (B9) |
 | Supprimer une entrée au milieu, ou la première | `SEQ_GAP` au `seq` suivant (TC-15, TC-25) | - |
 | Insérer une entrée au milieu, en décalant le `seq` suivant | `BROKEN_LINK` à la première entrée dont le lien ne correspond plus (TC-16) | - |
@@ -74,7 +74,7 @@ Deux rédacteurs simultanés ne créent jamais de trou ni de bifurcation (TC-08,
 | Supprimer les dernières entrées | - | Non détecté (TC-20, B9) |
 | Réécrire toute la chaîne, ou toutes les entrées à partir d'un `seq` donné, en recalculant chaque hash | - | Non détecté (B9) |
 | Supprimer la table et relancer le script de schéma | - | Non détecté : un journal vide est valide (TC-18, B9) |
-| Réécrire des lignes avec `ALTER TABLE ... ALTER COLUMN ... TYPE ... USING`, qui ne déclenche pas le déclencheur UPDATE | Une valeur modifiée casse la chaîne (comme ci-dessus) | La réécriture elle-même ne laisse aucune trace dans les protections |
+| Réécrire des lignes avec `ALTER TABLE ... ALTER COLUMN ... TYPE ... USING`, qui ne déclenche pas le déclencheur UPDATE | Une valeur modifiée casse la chaîne (comme ci-dessus ; aucun test dédié pour ce chemin) | La réécriture elle-même ne laisse aucune trace dans les protections |
 | Présenter une autre table à `verify`, par exemple en renommant des schémas pendant son exécution | - | Non détecté : un superutilisateur peut faire lire à `verify` n'importe quelle chaîne (classe B9, revue de sécurité s04) |
 | Accorder à `PUBLIC` un privilège qui n'ajoute rien au rôle d'écriture ni au rôle de lecture, comme `GRANT SELECT ... TO PUBLIC` | - | Non signalé : tous les rôles de la base peuvent alors lire le journal (confidentialité, pas intégrité). Un privilège accordé à `PUBLIC` que le rôle d'écriture ou de lecture n'avait pas, comme TRUNCATE, est signalé comme une protection manquante |
 | Modifier ce que le contrôle des protections ne couvre pas : la structure de la table (colonnes, types, clés), les privilèges de rôles autres que les trois, les déclencheurs d'événement, les appartenances de comptes de connexion autres que la session de `verify` | - | Non vérifié par `verify` en V1 (D108, `docs/deferred.md`) |
@@ -86,13 +86,15 @@ Les déclencheurs refusent UPDATE, DELETE et TRUNCATE à tous les rôles, superu
 | Peut faire | Détecté par `verify` | Non détecté |
 | --- | --- | --- |
 | Sans TLS, répondre aux requêtes de `verify` à la place du serveur | - | Non détecté : `verify` fait confiance au serveur (revue s04 V5) et peut afficher `OK` pour un journal qu'il n'a jamais lu. Utilisez `sslmode=verify-full` et `channel_binding=require` |
-| Sans TLS, lire les ajouts, ou les modifier en transit | Un changement qui casse la chaîne est détecté au `verify` suivant | Non détecté : un ajout modifié avec des hashs cohérents est une fausse entrée, comme en A1 |
+| Sans TLS, lire les ajouts, ou les modifier en transit | Un changement qui casse la chaîne est détecté au `verify` suivant (les règles de TC-13 à TC-16 ; aucun test dédié pour une modification en transit) | Non détecté : un ajout modifié avec des hashs cohérents est une fausse entrée, comme en A1 |
 | Cesser de répondre au milieu d'un ajout | - | L'ajout peut rester bloqué : `Journal` ne règle que `connect_timeout` et `lock_timeout`, sans keepalive TCP ni `tcp_user_timeout` par défaut. L'appelant peut régler `keepalives` et `tcp_user_timeout` dans le conninfo. `verify` règle lui-même les keepalives, `tcp_user_timeout` et un `statement_timeout` |
+
+L'exemple (`examples/`) transmet les réglages TLS de la connexion du superutilisateur (`sslmode`, `channel_binding`, qu'ils viennent de la chaîne, des variables `PG*` ou d'un service) à son exécution de `verify`, qui utilise donc les mêmes réglages TLS que la connexion du superutilisateur.
 
 #### A4. Quelqu'un sur l'hôte de l'application ou de `verify`
 
 - Une chaîne de connexion avec un mot de passe, dans `TRACECHAIN_DSN` ou dans le conninfo de `Journal`, est lisible par quiconque peut lire l'environnement du processus. Gardez le mot de passe dans `~/.pgpass` (mode `0600`) ou utilisez `service=` ; jamais sur la ligne de commande (D106).
-- La bibliothèque et `verify` ne mettent jamais la chaîne de connexion, le texte du pilote ou la valeur d'un champ dans une erreur ou une ligne de sortie. Le logger `DEBUG` de psycopg journalise l'hôte, le port et le texte d'erreur de libpq : laissez-le désactivé.
+- La bibliothèque et `verify` ne mettent jamais la chaîne de connexion, le texte du pilote ou la valeur d'un champ dans un message d'erreur ou une ligne de sortie. Les cadres de la trace d'appel, eux, contiennent cette valeur : une valeur refusée par `append` reste dans les variables locales des cadres (le cadre de l'appelant la contient déjà). Un outil qui capture les variables locales la recopie dans son rapport : un SDK de suivi d'erreurs avec la capture des variables locales activée, `capture_locals=True` du module `traceback`, `pytest -l`. Désactivez cette capture autour de `append`. Le logger `DEBUG` de psycopg journalise l'hôte, le port et le texte d'erreur de libpq : laissez-le désactivé.
 - Qui contrôle l'hôte qui exécute `verify` contrôle son résultat.
 - `ts` vient de l'horloge de l'hôte qui ajoute l'entrée : il est informatif et n'est jamais utilisé pour l'ordre (TC-30). Une horloge fausse donne des heures fausses, pas une chaîne cassée.
 
@@ -116,7 +118,7 @@ Les déclencheurs refusent UPDATE, DELETE et TRUNCATE à tous les rôles, superu
 Aucune de ces recommandations ne demande de nouveau code.
 
 1. **Gardez un point de référence hors de la base de données.** Après chaque `verify`, notez `last_seq` et `last_entry_hash` avec la date, à un endroit que l'administrateur de la base ne peut pas modifier. Plus tard, avec le rôle de connexion de lecture, vérifiez que `SELECT entry_hash FROM tracechain.tracechain_entries WHERE seq = <noted seq>` donne le hash noté, et que `verify` sort toujours avec le code 0 et un `last_seq` au moins aussi grand. Comme chaque hash couvre le précédent, cela montre que les entrées jusqu'au `seq` noté n'ont été ni modifiées ni supprimées. Cela ne montre rien sur les entrées qui le suivent.
-2. **Lancez `verify` avec un rôle de connexion de lecture dédié**, membre de `tracechain_reader` uniquement, via TLS avec `sslmode=verify-full` et `channel_binding=require`, depuis un hôte de confiance. Lancez-le régulièrement et conservez sa sortie : le contrôle des protections ne voit que ce qui est en place au moment où il s'exécute.
+2. **Lancez `verify` avec un rôle de connexion de lecture dédié**, membre de `tracechain_reader` uniquement, via TLS avec `sslmode=verify-full` et `channel_binding=require`, depuis un hôte de confiance. Utilisez les mêmes réglages TLS dans le conninfo de `Journal` : sans eux, un ajout peut être lu ou modifié en transit (A3). Lancez-le régulièrement et conservez sa sortie : le contrôle des protections ne voit que ce qui est en place au moment où il s'exécute.
 3. **Séparez l'administrateur de base de données des personnes et des agents dont les actions sont journalisées.** La limite B9 signifie qu'un administrateur peut réécrire le journal sans être détecté.
 4. **Limitez qui peut se connecter à la base de données** : tout rôle qui se connecte peut prendre le verrou consultatif, et tout privilège accordé à `PUBLIC` permet à tous les rôles de lire le journal.
 5. **Ne donnez jamais à `tracechain_owner` une connexion ou un membre**, et créez les rôles de connexion à part, chacun membre d'un seul rôle tracechain (D103).

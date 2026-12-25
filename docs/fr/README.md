@@ -9,9 +9,10 @@
 **Ce que la V1 ne détecte pas.** Sans signature ni ancrage externe, la V1 ne détecte pas :
 
 - la suppression des dernières entrées ;
-- la réécriture complète de la chaîne par quelqu'un qui recalcule chaque hash, par exemple un administrateur de base de données.
+- la réécriture de toutes les entrées à partir d'un `seq` donné jusqu'à la fin en recalculant chaque hash, par exemple la réécriture complète de la chaîne par un administrateur de base de données, ou la modification de la seule dernière entrée avec son hash recalculé ;
+- une table supprimée puis recréée par le script de schéma, ce qui donne un journal vide, valide.
 
-**Votre point de référence.** Quand le journal est valide, `verify` affiche le `seq` et le `entry_hash` de la dernière entrée. Notez-les à la main, hors de la base de données : plus tard, l'entrée qui porte ce `seq` doit toujours avoir ce hash. C'est la seule défense que la V1 offre contre les deux cas ci-dessus.
+**Votre point de référence.** Quand le journal est valide, `verify` affiche le `seq` et le `entry_hash` de la dernière entrée. Notez-les à la main, hors de la base de données : plus tard, l'entrée qui porte ce `seq` doit toujours avoir ce hash. C'est la seule défense que la V1 offre contre les cas ci-dessus, et pour les entrées jusqu'au `seq` noté seulement.
 
 Projet personnel. Tous droits réservés. Travail en cours, pas prêt pour la production.
 
@@ -30,15 +31,15 @@ Nécessite Docker, [uv](https://docs.astral.sh/uv/) et un shell, depuis la racin
    uv sync
    ```
 
-2. Donnez à l'exemple la chaîne de connexion du superutilisateur de cette base, dans `TRACECHAIN_EXAMPLE_DSN`. Gardez le mot de passe hors de la chaîne et hors de l'historique de votre shell : placez-le dans `~/.pgpass` (mode `0600`), sur une ligne `127.0.0.1:5432:tracechain_test:postgres:<password>`, puis :
+2. Donnez à l'exemple la chaîne de connexion du superutilisateur de ce cluster jetable, dans `TRACECHAIN_EXAMPLE_DSN`. Les rôles valent pour tout le cluster : l'exemple crée et modifie des rôles dans tout le cluster PostgreSQL, pas seulement dans la base, donc ne le pointez jamais vers un cluster qui compte. Gardez le mot de passe hors de la chaîne et hors de l'historique de votre shell : placez-le dans `~/.pgpass` (mode `0600`), sur une ligne `127.0.0.1:5432:tracechain_test:postgres:<password>`, puis :
 
    ```sh
    export TRACECHAIN_EXAMPLE_DSN="host=127.0.0.1 port=5432 dbname=tracechain_test user=postgres"
    ```
 
-   Les scripts refusent de s'exécuter (code de sortie 2, rien n'est modifié) quand la variable est absente ou vide, quand la connexion échoue, quand la session n'est pas celle d'un superutilisateur, ou quand la base ne s'appelle pas `tracechain_test`. `tamper.py` falsifie une ligne : ne le pointez jamais vers une base qui compte.
+   Les scripts refusent de s'exécuter (code de sortie 2, rien n'est modifié) quand la variable est absente ou vide, quand la connexion échoue, quand la session n'est pas celle d'un superutilisateur, ou quand la base ne s'appelle pas `tracechain_test`. `tamper.py` falsifie une ligne : ne le pointez jamais vers une base qui compte. Les scripts transmettent les réglages TLS de la connexion du superutilisateur (`sslmode`, `channel_binding`, qu'ils viennent de la chaîne, des variables `PG*` ou d'un service) à l'exécution de `verify`.
 
-3. Lancez le faux agent. Il applique le script de schéma, crée deux rôles de connexion de démonstration avec des mots de passe aléatoires conservés uniquement en mémoire, écrit une trace de 5 étapes (l'étape 4, `tool.executed`, échoue avec un `error_code`), puis lance `tracechain verify` :
+3. Lancez le faux agent. Il applique le script de schéma, crée deux rôles de connexion de démonstration avec des mots de passe aléatoires conservés uniquement en mémoire et valables une heure (`VALID UNTIL`), écrit une trace de 5 étapes (l'étape 4, `tool.executed`, échoue avec un `error_code`), puis lance `tracechain verify` :
 
    ```sh
    uv run python examples/fake_agent.py
@@ -147,7 +148,7 @@ Erreurs. Rien n'est filtré ni corrigé en silence.
 | `AppendOutcomeUnknownError` (une `JournalError`, étape `commit`) | Le `COMMIT` a échoué | Inconnu : l'entrée a pu être écrite ou non. Il n'y a pas de nouvelle tentative automatique ; une nouvelle tentative peut enregistrer l'action deux fois (la chaîne reste valide) |
 | `TypeError`, `ValueError` | `Journal` construit avec un conninfo qui n'est pas une `str`, ou un délai qui n'est pas un `int` de 1 à 2 147 483 647 | Rien |
 
-Aucun message ne contient jamais la chaîne de connexion, le texte du pilote ou la valeur d'un champ.
+Aucun message d'exception ne contient jamais la chaîne de connexion, le texte du pilote ou la valeur d'un champ. Les cadres de la trace d'appel, eux, contiennent cette valeur : une valeur refusée reste dans les variables locales des cadres (le cadre de l'appelant la contient déjà). Un outil qui capture les variables locales la recopie dans son rapport : un SDK de suivi d'erreurs avec la capture des variables locales activée, `capture_locals=True` du module `traceback`, `pytest -l`. Désactivez cette capture autour de `append`.
 
 ## `tracechain verify`
 

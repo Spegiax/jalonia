@@ -7,9 +7,10 @@
 **What V1 does not detect.** Without signatures or external anchoring, V1 does not detect:
 
 - the deletion of the last entries;
-- a complete rewrite of the chain by someone who recomputes every hash, such as a database administrator.
+- a rewrite of every entry from a given `seq` to the end with every hash recomputed, such as a complete rewrite of the chain by a database administrator, or a change of the last entry alone with its hash recomputed;
+- a table dropped and created again by the schema script, which gives an empty log, valid.
 
-**Your reference point.** When the log is valid, `verify` prints the `seq` and the `entry_hash` of the last entry. Note them by hand, outside the database: later, the entry at that `seq` must still have that hash. This is the only defence V1 offers against the two cases above.
+**Your reference point.** When the log is valid, `verify` prints the `seq` and the `entry_hash` of the last entry. Note them by hand, outside the database: later, the entry at that `seq` must still have that hash. This is the only defence V1 offers against the cases above, for the entries up to the noted `seq` only.
 
 Personal project. All rights reserved. Work in progress, not production-ready.
 
@@ -28,15 +29,15 @@ Needs Docker, [uv](https://docs.astral.sh/uv/) and a shell, from the repository 
    uv sync
    ```
 
-2. Give the example the connection string of the superuser of that database, in `TRACECHAIN_EXAMPLE_DSN`. Keep the password out of the string and out of your shell history: put it in `~/.pgpass` (mode `0600`), as one line `127.0.0.1:5432:tracechain_test:postgres:<password>`, then:
+2. Give the example the connection string of the superuser of that throwaway cluster, in `TRACECHAIN_EXAMPLE_DSN`. Roles are cluster-wide: the example creates and changes roles in the whole PostgreSQL cluster, not only in the database, so never point it at a cluster that matters. Keep the password out of the string and out of your shell history: put it in `~/.pgpass` (mode `0600`), as one line `127.0.0.1:5432:tracechain_test:postgres:<password>`, then:
 
    ```sh
    export TRACECHAIN_EXAMPLE_DSN="host=127.0.0.1 port=5432 dbname=tracechain_test user=postgres"
    ```
 
-   The scripts refuse to run (exit 2, nothing changed) when the variable is missing or empty, when the connection fails, when the session is not a superuser, or when the database is not named `tracechain_test`. `tamper.py` forges a row: never point it at a database that matters.
+   The scripts refuse to run (exit 2, nothing changed) when the variable is missing or empty, when the connection fails, when the session is not a superuser, or when the database is not named `tracechain_test`. `tamper.py` forges a row: never point it at a database that matters. The scripts pass the TLS settings of the superuser connection (`sslmode`, `channel_binding`, whether they come from the string, the `PG*` variables or a service) to the `verify` run.
 
-3. Run the fake agent. It applies the schema script, creates two demo login roles with random passwords kept in memory only, writes one trace of 5 steps (step 4, `tool.executed`, fails with an `error_code`), then runs `tracechain verify`:
+3. Run the fake agent. It applies the schema script, creates two demo login roles with random passwords kept in memory only and valid for one hour (`VALID UNTIL`), writes one trace of 5 steps (step 4, `tool.executed`, fails with an `error_code`), then runs `tracechain verify`:
 
    ```sh
    uv run python examples/fake_agent.py
@@ -145,7 +146,7 @@ Errors. Nothing is filtered or fixed silently.
 | `AppendOutcomeUnknownError` (a `JournalError`, step `commit`) | The `COMMIT` failed | Unknown: the entry may or may not be written. There is no automatic retry; a retry may record the action twice (the chain stays valid) |
 | `TypeError`, `ValueError` | `Journal` built with a conninfo that is not a `str`, or a timeout that is not an `int` from 1 to 2,147,483,647 | Nothing |
 
-No message ever holds the connection string, the driver text or a field value.
+No exception message ever holds the connection string, the driver text or a field value. The traceback frames still hold the field value: a refused value stays in the local variables of the frames (the caller's frame already holds it). A tool that captures local variables copies it into its report: an error-tracking SDK with local-variable capture on, `capture_locals=True` of the `traceback` module, `pytest -l`. Turn that capture off around `append`.
 
 ## `tracechain verify`
 

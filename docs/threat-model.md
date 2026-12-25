@@ -4,7 +4,7 @@ Jalonia assumes that every brick may be compromised: no brick trusts another on 
 
 ## tracechain V1
 
-References: contract `docs/specs/tracechain/contract-v1.md` (B5 to B9, test cases TC-01 to TC-33), decisions in `docs/technical-decisions.md` (Dnn). Every "detected" below names the test case that proves it; the tests run against a real PostgreSQL.
+References: contract `docs/specs/tracechain/contract-v1.md` (B5 to B9, test cases TC-01 to TC-33), decisions in `docs/technical-decisions.md` (Dnn). Every "detected" below names the test case that proves it, or says that no dedicated test exists; the tests run against a real PostgreSQL.
 
 ### What V1 proves, and its limit (B9)
 
@@ -21,7 +21,7 @@ The `entry_hash` printed by `verify` lets a user note a reference point outside 
 
 | Asset | Protected by |
 | --- | --- |
-| Integrity of the stored entries: no entry changed, removed or inserted before the last one without detection | Hash chain (B2), append-only triggers and roles (B6), `verify` (B7) |
+| Integrity of the stored entries: no entry changed, removed or inserted before the last one without detection, unless every later hash is recomputed (B9) | Hash chain (B2), append-only triggers and roles (B6), `verify` (B7) |
 | Order and continuity of the chain: no gap, no fork under concurrent writers | Advisory lock in each append, primary key on `seq`, unique `entry_hash` (B5, B6; TC-08, TC-28, TC-29, TC-31) |
 | Absence of content and of personal values in the log | Format 1: closed lists, `attrs` allow-list, identifier-only text, `actor` form (B1, B3, B4, D73, D87; TC-03 to TC-06, TC-26) |
 | Secrets: connection strings and passwords | Never in an error, a log line or an output (rule 7); `TRACECHAIN_DSN` read from the environment only (D106) |
@@ -63,7 +63,7 @@ Two writers at the same time never create a gap or a fork (TC-08, TC-31); a writ
 | Can do | Detected by `verify` | Not detected |
 | --- | --- | --- |
 | Disable, drop or weaken a trigger (mode `D`, `O` or `R`, another definition, another function), grant UPDATE, DELETE, TRUNCATE or more to the writer or INSERT to the reader, replace the trigger function, enable row level security, add a rule or another trigger, attach a parent or child table, give `tracechain_owner` a login or a member | `PROTECTION_MISSING`, exit 1, even if the chain is intact (TC-33), **if the change is still in place when `verify` runs** | The protection check holds at the time `verify` runs only: "disable, tamper, re-enable" leaves no trace in the protections. The altered values are still caught by the chain (next rows) |
-| Change one row (triggers bypassed), any column, first or last entry included | `HASH_MISMATCH` at that `seq` (TC-13, TC-24) | - |
+| Change one row (triggers bypassed), any column, first or last entry included | Detected and pointed to (TC-13, TC-24): `HASH_MISMATCH` at that `seq` for a data field or `entry_hash`; `UNKNOWN_FORMAT` at that `seq` when `format_version` is changed, `SEQ_GAP` at the next `seq` when `seq` is changed, `BROKEN_LINK` at that `seq` when `prev_hash` is changed | - |
 | Change one row and recompute its own hash | `BROKEN_LINK` at the next `seq` (TC-14) | Not detected if it is the last entry: that is a rewrite of the tail (B9) |
 | Delete an entry in the middle, or the first one | `SEQ_GAP` at the next `seq` (TC-15, TC-25) | - |
 | Insert an entry in the middle, shifting the next `seq` | `BROKEN_LINK` at the first entry whose link no longer matches (TC-16) | - |
@@ -72,7 +72,7 @@ Two writers at the same time never create a gap or a fork (TC-08, TC-31); a writ
 | Delete the last entries | - | Not detected (TC-20, B9) |
 | Rewrite the whole chain, or every entry from a given `seq`, with every hash recomputed | - | Not detected (B9) |
 | Drop the table and run the schema script again | - | Not detected: an empty log is valid (TC-18, B9) |
-| Rewrite rows with `ALTER TABLE ... ALTER COLUMN ... TYPE ... USING`, which does not fire the UPDATE trigger | A changed value breaks the chain (as above) | The rewrite itself leaves no trace in the protections |
+| Rewrite rows with `ALTER TABLE ... ALTER COLUMN ... TYPE ... USING`, which does not fire the UPDATE trigger | A changed value breaks the chain (as above; no dedicated test for this path) | The rewrite itself leaves no trace in the protections |
 | Present another table to `verify`, for instance by renaming schemas while it runs | - | Not detected: a superuser can make `verify` read any chain (class B9, s04 security review) |
 | Grant to `PUBLIC` a privilege that adds nothing to the writer or the reader, such as `GRANT SELECT ... TO PUBLIC` | - | Not reported: every role of the database can then read the log (confidentiality, not integrity). A privilege to `PUBLIC` that the writer or the reader did not have, such as TRUNCATE, is reported as a missing protection |
 | Change what the protection check does not cover: the structure of the table (columns, types, keys), privileges of roles other than the three, event triggers, memberships of login accounts other than the session of `verify` | - | Not checked by `verify` in V1 (D108, `docs/deferred.md`) |
@@ -84,13 +84,15 @@ The triggers refuse UPDATE, DELETE and TRUNCATE for every role, superuser and ow
 | Can do | Detected by `verify` | Not detected |
 | --- | --- | --- |
 | Without TLS, answer the queries of `verify` in place of the server | - | Not detected: `verify` trusts the server (s04 review V5) and can print `OK` for a log it never read. Use `sslmode=verify-full` and `channel_binding=require` |
-| Without TLS, read the appends, or change them in flight | A change that breaks the chain is caught at the next `verify` | Not detected: an append changed with consistent hashes is a false entry, as in A1 |
+| Without TLS, read the appends, or change them in flight | A change that breaks the chain is caught at the next `verify` (the rules of TC-13 to TC-16; no dedicated test for a change in transit) | Not detected: an append changed with consistent hashes is a false entry, as in A1 |
 | Stop answering in the middle of an append | - | The append can block: `Journal` sets only `connect_timeout` and `lock_timeout`, no TCP keepalive and no `tcp_user_timeout` by default. The caller can set `keepalives` and `tcp_user_timeout` in the conninfo. `verify` sets keepalives, `tcp_user_timeout` and a `statement_timeout` itself |
+
+The example (`examples/`) passes the TLS settings of the superuser connection (`sslmode`, `channel_binding`, whether they come from the string, the `PG*` variables or a service) to its `verify` run, so that run uses the same TLS settings as the superuser connection.
 
 #### A4. Someone on the host of the application or of `verify`
 
 - A connection string with a password, in `TRACECHAIN_DSN` or in the conninfo of `Journal`, is readable by whoever can read the environment of the process. Keep the password in `~/.pgpass` (mode `0600`) or use `service=`; never on the command line (D106).
-- The library and `verify` never put the connection string, the driver text or a field value in an error or an output line. The `DEBUG` logger of psycopg logs the host, the port and the libpq error text: keep it off.
+- The library and `verify` never put the connection string, the driver text or a field value in an error message or an output line. The traceback frames still hold the field value: a value refused by `append` stays in the local variables of the frames (the caller's frame already holds it). A tool that captures local variables copies it into its report: an error-tracking SDK with local-variable capture on, `capture_locals=True` of the `traceback` module, `pytest -l`. Turn that capture off around `append`. The `DEBUG` logger of psycopg logs the host, the port and the libpq error text: keep it off.
 - Whoever controls the host that runs `verify` controls its result.
 - `ts` comes from the clock of the host that appends: it is informative and never used for ordering (TC-30). A wrong clock gives wrong times, not a broken chain.
 
@@ -114,7 +116,7 @@ The triggers refuse UPDATE, DELETE and TRUNCATE for every role, superuser and ow
 No new code is needed for these.
 
 1. **Keep a reference point outside the database.** After each `verify`, note `last_seq` and `last_entry_hash` with the date, somewhere the database administrator cannot change. Later, as the reader login, check `SELECT entry_hash FROM tracechain.tracechain_entries WHERE seq = <noted seq>` gives the noted hash, and that `verify` still exits 0 with a `last_seq` at least as large. Because each hash covers the previous one, this shows that the entries up to the noted `seq` were not changed or deleted. It shows nothing about the entries after it.
-2. **Run `verify` with a dedicated reader login**, member of `tracechain_reader` only, over TLS with `sslmode=verify-full` and `channel_binding=require`, from a host you trust. Run it regularly and keep its output: the protection check only sees what is in place when it runs.
+2. **Run `verify` with a dedicated reader login**, member of `tracechain_reader` only, over TLS with `sslmode=verify-full` and `channel_binding=require`, from a host you trust. Use the same TLS settings in the conninfo of `Journal`: without them, an append can be read or changed in transit (A3). Run it regularly and keep its output: the protection check only sees what is in place when it runs.
 3. **Keep the database administrator apart from the people and the agents whose actions are logged.** The B9 limit means an administrator can rewrite the log undetected.
 4. **Limit who can connect to the database**: any role that connects can take the advisory lock, and any privilege given to `PUBLIC` lets every role read the log.
 5. **Never give `tracechain_owner` a login or a member**, and create the login roles apart, each a member of one tracechain role only (D103).
