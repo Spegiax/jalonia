@@ -12,9 +12,12 @@ One line per point: what was chosen, why, how to undo.
 | R6 | `tamper.py` changes the last `tool.executed` entry in error to `status = 'ok'`, `error_code = NULL` | A plausible forgery (hiding a failure) that stays valid against B1, so only the hash catches it | Change another field or another row |
 | R7 | `mypy --strict examples` added to the CI `typecheck` job | The examples are code shown to readers; same standard as `scripts/` | Remove the step |
 | R8 | One README, at the repository root; no `packages/tracechain/README.md` | Publication on PyPI is not in V1; one README to keep up to date | Add a package README when publishing |
+| R9 | Security review: yes | The example holds a superuser connection string, creates logins with passwords and disables the triggers; the threat model states the security limits of V1 | - |
 | R10 | `examples` added to pytest `pythonpath` (root `pyproject.toml`) | `test_example.py` imports `_demo` in-process for the refusal and unexpected-error tests | Import by file path in the test |
 | R11 | Demo login strings built from the effective parameters of the superuser connection (host, hostaddr, port, dbname); no `PG*` variable passed to `verify` | libpq reads `PG*`: without this, `verify` could read another database than the one written (plan review reserve 2) | Build from the original string only |
-| R9 | Security review: yes | The example holds a superuser connection string, creates logins with passwords and disables the triggers; the threat model states the security limits of V1 | - |
+| R12 | `examples` added to `mypy_path` (root `pyproject.toml`) | `mypy --strict examples` cannot resolve `import _demo` without it | Remove it and pass `MYPYPATH=examples` in the CI step |
+| R13 | ST3 and ST4 committed together (4fcee69), and before ST1 (899d4c2): the README described `examples/` one commit before they existed | Written in parallel by two agents; no history rewrite (no force push) | - |
+| R14 | A second PostgreSQL container (`jalonia-s05-pg`, 127.0.0.1:5433) used for the local runs of this branch | Another session ran its slow tests on the same cluster at the same time, and TC-21 failed once on its 100,000 entries; roles are cluster-wide, so a second database is not enough | `docker rm -f jalonia-s05-pg` |
 
 ## To review with Victor
 
@@ -33,3 +36,6 @@ Points decided by the orchestration while Victor was away (2026-12-25, from 00:2
 | V9 | D102 says a superuser can bypass the triggers only by disabling or dropping them, "which verify detects": true only at the time `verify` runs (disable, tamper, re-enable leaves no trace), and `ALTER TABLE ... ALTER COLUMN TYPE ... USING` rewrites rows without the UPDATE trigger (changed values still break the hash) | The threat model states the restriction | Proposed new text: "Les triggers refusent UPDATE, DELETE et TRUNCATE pour tous les rôles, superutilisateur compris ; un superutilisateur ou le propriétaire peut les contourner (désactivation, suppression, réécriture de table) ; verify détecte un trigger absent ou désactivé au moment où il tourne, et une valeur modifiée par la chaîne de hash" |
 | V10 | The Type check line of CLAUDE.md lists `-p jalonia.tracechain` only; CI also checks `scripts` and now `examples` | CLAUDE.md not edited (no agent edits it) | Update the line to the three commands |
 | V11 | The README states the versions tested (Python 3.14, PostgreSQL 18); D80 allows Python 3.12 and PostgreSQL 16, neither run in CI (s04 V8; `requires-python` is `==3.14.*`) | Written as such | Align D80 with what is tested, or add versions to the CI matrix |
+| V12 | Code review M6 and TC-23: the legal references of `docs/compliance.md` (Regulation (EU) 2026/1744 and its dates, AI Act art. 12, 19, 26(6), 113, CJEU C-413/23 P point 86) were checked on EUR-Lex by the writing agent; the reviewers could not check them | Links in the document | Open the links during the TC-23 review |
+| V13 | Demo login roles expire one hour after each run (`VALID UNTIL`, security review M1) and the example passes the TLS settings of the superuser connection to `verify` (security review I1) | Applied and tested | Confirm |
+
