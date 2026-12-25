@@ -54,7 +54,7 @@ Mutations by hand, then reverted: acceptance made unconditional when `${{ matrix
 | 1 | `ci.yml` matrix, `tests/test_pins.py` (`image_problems`, `key_dodges`, broken copies), compose comment | Critical | An unpinned or wrong image would pass the pin check silently: caught by TC-P3, TC-P4 and the mutations |
 | 2 | This plan, `docs/specs/README.md` | Simple | Wrong text: caught by code-reviewer |
 
-Security review: proposed No (a CI change already covered by the pin tests, no new trust boundary, no new action or dependency); decided by Victor at the PR.
+Security review: yes. Proposed No at first; Victor pointed on 2026-12-25 to the workflow rule (CLAUDE.md: CI and Docker are reminders for a security review), so it runs.
 
 ## Known limits
 
