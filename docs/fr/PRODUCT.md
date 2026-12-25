@@ -70,7 +70,7 @@ Jalonia est construit au niveau de l'article 12 de l'AI Act (tenue des journaux)
 
 Jalonia ne rend pas à lui seul une organisation conforme : il couvre la partie technique de ses obligations et la rend prouvable. La gouvernance, les contrats, la formation et les analyses d'impact restent à la charge de l'organisation (vision §9). La partie tracechain est détaillée dans `docs/compliance.md`.
 
-**TO VALIDATE** : les dates d'application de l'AI Act et le détail des obligations par article figurent dans la vision (§9) mais doivent être vérifiés sur le droit en vigueur avant d'être écrits dans le dépôt. Ils sont volontairement absents de ce document.
+Les dates d'application de l'AI Act et les obligations par article ne sont tenues qu'à un seul endroit, `docs/compliance.md`, et ne sont pas répétées ici.
 
 ## Ce que Jalonia ne fait pas
 

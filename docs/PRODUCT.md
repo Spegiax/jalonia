@@ -68,7 +68,7 @@ Jalonia is built to the level of Article 12 of the AI Act (record-keeping) from 
 
 Jalonia does not make an organisation compliant on its own: it covers the technical part of its obligations and makes it provable. Governance, contracts, training and impact assessments stay with the organisation (vision §9). The tracechain part is detailed in `docs/compliance.md`.
 
-**TO VALIDATE**: the application dates of the AI Act and the exact obligations per article are in the vision (§9) but must be checked against the current law before they are written in the repository. They are left out of this document on purpose.
+The application dates of the AI Act and the obligations per article are kept in one place only, `docs/compliance.md`, and are not repeated here.
 
 ## What Jalonia does not do
 
