@@ -460,3 +460,135 @@ def test_relation_holding_data_outside_the_schema_fails(
 ) -> None:
     with pytest.raises(pytest.fail.Exception):
         leak_parts.check_outside([("public", "stray", kind)])
+
+
+# MD5 and SHA-1 (Victor, 2026-12-25): same substrings, forms and encodings as SHA-256.
+
+
+def _digest(algorithm: str, text: str) -> bytes:
+    data = text.encode("utf-8")
+    if algorithm == "md5":
+        return hashlib.md5(data, usedforsecurity=False).digest()
+    return hashlib.sha1(data, usedforsecurity=False).digest()
+
+
+BASE64_LENGTHS = {"md5": 22, "sha1": 27}
+HEX_LENGTHS = {"md5": 32, "sha1": 40}
+DIGEST_CASES = [
+    (algorithm, form) for algorithm in ("md5", "sha1") for form in DIGEST_FORMS
+]
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "form"), DIGEST_CASES, ids=[f"{a}-{f}" for a, f in DIGEST_CASES]
+)
+def test_md5_and_sha1_of_a_value_are_found_in_every_form(
+    algorithm: str, form: str, leak_parts: Parts, needles: Needles
+) -> None:
+    text = DIGEST_FORMS[form](_digest(algorithm, EMAIL))
+    if form == "hex-prefixed":
+        text = algorithm + ":" + _digest(algorithm, EMAIL).hex()
+    length = HEX_LENGTHS[algorithm] if form.startswith("hex") else None
+    expected = (algorithm, length or BASE64_LENGTHS[algorithm])
+    if expected not in _hits(leak_parts, needles, text):
+        pytest.fail(f"the {algorithm} digest in form {form} was missed", pytrace=False)
+
+
+@pytest.mark.parametrize("algorithm", ["md5", "sha1"])
+def test_md5_and_sha1_of_a_four_gram_and_of_three_characters(
+    algorithm: str, leak_parts: Parts, needles: Needles
+) -> None:
+    if (algorithm, HEX_LENGTHS[algorithm]) not in _hits(
+        leak_parts, needles, _digest(algorithm, "nerv").hex()
+    ):
+        pytest.fail(f"the {algorithm} of a 4-gram was missed", pytrace=False)
+    found = _hits(leak_parts, needles, _digest(algorithm, "ner").hex())
+    if any(kind == algorithm for kind, _ in found):
+        pytest.fail(f"the {algorithm} of 3 characters gave a hit", pytrace=False)
+
+
+@pytest.mark.parametrize("algorithm", ["md5", "sha1"])
+def test_truncated_md5_and_sha1_are_found_at_any_offset(
+    algorithm: str, leak_parts: Parts, needles: Needles
+) -> None:
+    digest = _digest(algorithm, EMAIL).hex()
+    for start in (0, 7, len(digest) - 16):
+        found = _hits(leak_parts, needles, "user:" + digest[start : start + 16])
+        if (algorithm, 16) not in found:
+            pytest.fail(
+                f"a 16-hex window of the {algorithm} at offset {start} was missed",
+                pytrace=False,
+            )
+
+
+# Hex and base64 of the clear value (Victor, 2026-12-25).
+
+CLEAR = "camille.nerval"
+
+
+def _clear_cases() -> dict[str, tuple[str, str, int]]:
+    data = CLEAR.encode("utf-8")
+    standard = base64.b64encode(data).decode("ascii")
+    accented = "annulée".encode()
+    # No substring of the prompt has "+" or "/" in its base64, so the URL-safe form
+    # equals the standard one here; the translation is covered by the digest tests.
+    urlsafe = base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+    return {
+        "hex-lower": (data.hex(), "hex", len(CLEAR)),
+        "hex-upper": (data.hex().upper(), "hex", len(CLEAR)),
+        "hex-odd-offset": ("a" + data.hex(), "hex", len(CLEAR)),
+        "base64-padded": (standard, "base64", len(CLEAR)),
+        "base64-unpadded": (standard.rstrip("="), "base64", len(CLEAR)),
+        "base64-misaligned": ("Q" + standard, "base64", len(CLEAR)),
+        "base64-urlsafe": ("user:" + urlsafe, "base64", len(CLEAR)),
+        "base64-accented": (
+            base64.b64encode(accented).decode("ascii"),
+            "base64",
+            len("annulée"),
+        ),
+        "hex-four-characters": (b"nerv".hex(), "hex", 4),
+    }
+
+
+@pytest.mark.parametrize("case", list(_clear_cases()))
+def test_hex_and_base64_of_the_clear_value_are_found(
+    case: str, leak_parts: Parts, needles: Needles
+) -> None:
+    text, kind, length = _clear_cases()[case]
+    if (kind, length) not in _hits(leak_parts, needles, text):
+        pytest.fail(f"the clear value encoded as {case} was missed", pytrace=False)
+
+
+def test_encoding_of_three_characters_is_not_a_hit(
+    leak_parts: Parts, needles: Needles
+) -> None:
+    for text in (b"ner".hex(), base64.b64encode(b"ner").decode("ascii")):
+        if any(
+            kind in {"hex", "base64"} for kind, _ in _hits(leak_parts, needles, text)
+        ):
+            pytest.fail("the encoding of 3 characters gave a hit", pytrace=False)
+
+
+def test_exempt_mode_skips_the_decoded_search(
+    leak_parts: Parts, needles: Needles
+) -> None:
+    found = _hits(leak_parts, needles, CLEAR.encode().hex(), fragments="none")
+    if any(kind in {"hex", "base64"} for kind, _ in found):
+        pytest.fail("an exempt value was decoded and searched", pytrace=False)
+
+
+@pytest.mark.parametrize(
+    "word",
+    [b"nerv".hex(), base64.b64encode(b"nerval").decode("ascii")],
+    ids=["hex", "base64"],
+)
+def test_precondition_fails_on_an_encoded_needle_in_the_vocabulary(
+    word: str, leak_needles: NeedlesFactory
+) -> None:
+    try:
+        leak_needles({"name": NAME}, (*VOCABULARY, word))
+    except pytest.fail.Exception as error:
+        if str(error) != PRECONDITION:
+            pytest.fail("the precondition failed with another message", pytrace=False)
+    else:
+        pytest.fail("the precondition accepted an encoded needle", pytrace=False)

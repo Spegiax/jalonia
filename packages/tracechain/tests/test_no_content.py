@@ -16,6 +16,7 @@ Every value is fictional (rule 1). No assert prints a needle, a hit or an error 
 (E03): failures use ``pytest.fail`` with fixed messages naming a place and a kind.
 """
 
+import base64
 import hashlib
 import json
 import logging
@@ -61,6 +62,10 @@ IBAN_BANK_CODE = "99999"
 # A 4-gram of the prompt made of a to f only (in "effacer"), for attrs-hex-letters.
 HEX_LETTERS = "face"
 EMAIL_SHA256 = hashlib.sha256(EMAIL.encode("utf-8")).hexdigest()
+EMAIL_SHA1 = hashlib.sha1(EMAIL.encode("utf-8"), usedforsecurity=False).hexdigest()
+EMAIL_MD5 = hashlib.md5(EMAIL.encode("utf-8"), usedforsecurity=False).hexdigest()
+NAME_BASE64URL = base64.urlsafe_b64encode(NAME.encode("utf-8")).decode().rstrip("=")
+NAME_HEX = NAME.encode("utf-8").hex()
 
 ACTOR = "agent:support"
 TOOL = "crm.lookup"
@@ -91,6 +96,7 @@ class Needles(Protocol):
     """What this file uses of ``LeakNeedles`` (conftest.py)."""
 
     def has_fragment(self, text: str) -> bool: ...
+    def holds_needle(self, text: str) -> bool: ...
 
 
 class Hit(Protocol):
@@ -175,7 +181,9 @@ class FictionalAgent:
     """An agent that holds the prompt for its whole run and writes the 5 steps of B8.
 
     ``trace_id`` and ``span_id`` are drawn with ``secrets.token_hex`` and drawn again
-    while one holds a needle 4-gram, so these caller-chosen columns need no exemption.
+    while one gives any hit of the search (a needle 4-gram, a needle decoded from its
+    hex or base64, a digest window), so these caller-chosen columns need no
+    exemption.
     """
 
     def __init__(self, prompt: str, needles: Needles) -> None:
@@ -186,7 +194,7 @@ class FictionalAgent:
     def _draw(self, nbytes: int) -> str:
         while True:
             value = secrets.token_hex(nbytes)
-            if value.count("0") != len(value) and not self._needles.has_fragment(value):
+            if value.count("0") != len(value) and not self._needles.holds_needle(value):
                 return value
 
     def run(
@@ -386,6 +394,19 @@ LEAKS: dict[str, tuple[dict[str, object], tuple[str, str, int]]] = {
     "error-code-email-sha256-truncated": (
         {"status": "error", "error_code": EMAIL_SHA256[:16].upper()},
         ("error_code", "sha256", 16),
+    ),
+    "trace-id-email-md5": ({"trace_id": EMAIL_MD5}, ("trace_id", "md5", 32)),
+    "actor-email-sha1-truncated": (
+        {"actor": "user:" + EMAIL_SHA1[:32]},
+        ("actor", "sha1", 16),
+    ),
+    "actor-name-base64": (
+        {"actor": "user:" + NAME_BASE64URL},
+        ("actor", "base64", len(NAME)),
+    ),
+    "trace-id-name-hex": (
+        {"trace_id": NAME_HEX + "a" * (32 - len(NAME_HEX))},
+        ("trace_id", "hex", len(NAME)),
     ),
 }
 

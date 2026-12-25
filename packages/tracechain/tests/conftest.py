@@ -684,8 +684,6 @@ LEAK_COLUMN_TYPES = frozenset({"text", "integer", "bigint", "smallint", "jsonb"}
 # Every 16-hex window of every digest is looked up in every value (truncated hash,
 # Q-6 widened after review).
 LEAK_HEX_WINDOW = 16
-LEAK_SHA256_HEX = 64
-LEAK_SHA256_BASE64 = 43
 # Fixed words that may appear in any stored value or in the output of verify. A needle
 # 4-gram found here would be a false hit, so it fails the precondition instead.
 LEAK_BASE_VOCABULARY = (
@@ -747,20 +745,137 @@ def _substrings(text: str) -> set[str]:
     }
 
 
+def _md5(data: bytes) -> bytes:
+    return hashlib.md5(data, usedforsecurity=False).digest()
+
+
+def _sha1(data: bytes) -> bytes:
+    return hashlib.sha1(data, usedforsecurity=False).digest()
+
+
+def _sha256(data: bytes) -> bytes:
+    return hashlib.sha256(data).digest()
+
+
+# The digests looked up, by hit kind. Only these three (Victor, 2026-12-25).
+LEAK_DIGESTS: tuple[tuple[str, Callable[[bytes], bytes]], ...] = (
+    ("sha256", _sha256),
+    ("sha1", _sha1),
+    ("md5", _md5),
+)
+
+
+@final
+class _DigestNeedles:
+    """The digests of one algorithm: whole hex (any case), the base64 text without
+    padding (standard; URL-safe is translated first), and every 16-hex window, kept
+    as a sorted array of 64-bit integers looked up by bisection."""
+
+    __slots__ = ("_b64", "_b64_length", "_hex", "_hex_length", "_windows")
+
+    def __init__(self, digests: Sequence[bytes]) -> None:
+        size = len(digests[0])
+        self._hex_length = 2 * size
+        self._b64_length = -(-4 * size // 3)
+        self._hex = frozenset(digest.hex() for digest in digests)
+        self._b64 = frozenset(
+            base64.b64encode(digest).decode("ascii")[: self._b64_length]
+            for digest in digests
+        )
+        mask = (1 << (4 * LEAK_HEX_WINDOW)) - 1
+        windows: list[int] = []
+        for digest in digests:
+            number = int.from_bytes(digest, "big")
+            windows.extend(
+                (number >> shift) & mask
+                for shift in range(0, 4 * (self._hex_length - LEAK_HEX_WINDOW) + 1, 4)
+            )
+        windows.sort()
+        self._windows = array("Q", windows)
+
+    @property
+    def count(self) -> int:
+        return len(self._hex)
+
+    def _has_window(self, window: str) -> bool:
+        value = int(window, 16)
+        index = bisect.bisect_left(self._windows, value)
+        return index < len(self._windows) and self._windows[index] == value
+
+    def longest(self, hex_runs: Sequence[str], b64_runs: Sequence[str]) -> int:
+        """Length of the longest token found: the whole hex digest, its base64 text,
+        or 16 for a 16-hex window; 0 if none."""
+        found = 0
+        for run in hex_runs:
+            folded = run.lower()
+            for start in range(len(folded) - self._hex_length + 1):
+                if folded[start : start + self._hex_length] in self._hex:
+                    return self._hex_length
+            if found < LEAK_HEX_WINDOW:
+                for start in range(len(folded) - LEAK_HEX_WINDOW + 1):
+                    if self._has_window(folded[start : start + LEAK_HEX_WINDOW]):
+                        found = LEAK_HEX_WINDOW
+                        break
+        for run in b64_runs:
+            standard = run.translate(_LEAK_URLSAFE)
+            for start in range(len(standard) - self._b64_length + 1):
+                if standard[start : start + self._b64_length] in self._b64:
+                    found = max(found, self._b64_length)
+                    break
+        return found
+
+
+def _decoded_runs(text: str) -> list[tuple[str, str]]:
+    """(kind, text) of every hex run of ``text`` decoded at both nibble alignments and
+    of every base64 run (standard or URL-safe, padded or not) decoded at its four
+    alignments, as UTF-8 with replacement. A run too short to hold 4 bytes is left
+    out. Decoding the haystack finds the encoding of a needle at any offset and of
+    any length, which encoding the needles could not (base64 depends on alignment)."""
+    decoded: list[tuple[str, str]] = []
+    for run in _LEAK_HEX_RUN.findall(text):
+        for offset in (0, 1):
+            chunk = run[offset:]
+            chunk = chunk[: len(chunk) // 2 * 2]
+            if len(chunk) >= 2 * LEAK_MIN_FRAGMENT:
+                data = bytes.fromhex(chunk)
+                decoded.append(("hex", data.decode("utf-8", errors="replace")))
+    for run in _LEAK_BASE64_RUN.findall(text):
+        standard = run.translate(_LEAK_URLSAFE)
+        for offset in range(4):
+            chunk = standard[offset:]
+            rest = len(chunk) % 4
+            if rest == 1:
+                chunk = chunk[:-1]
+            elif rest:
+                chunk += "=" * (4 - rest)
+            if len(chunk) < 2 * LEAK_MIN_FRAGMENT:
+                continue
+            try:
+                data = base64.b64decode(chunk)
+            except ValueError:
+                continue
+            decoded.append(("base64", data.decode("utf-8", errors="replace")))
+    return decoded
+
+
 @final
 class LeakNeedles:
     """What the leak search looks for, built once from the values of a prompt.
 
     - fragments: every substring of 4 characters or more of every casefolded form;
-    - SHA-256: of the UTF-8 bytes of every substring of 4 characters or more of every
-      form, looked up as hex (any case, with or without ``sha256:``), as standard and
-      URL-safe base64 (padded or not), and as any 16-hex window of a digest (kept
-      as a sorted array of 64-bit integers, looked up by bisection).
+    - hex and base64 of the clear value: the hex and base64 runs of a haystack are
+      decoded and searched for fragments (kinds ``hex`` and ``base64``), so the
+      UTF-8 bytes of any substring of 4 characters or more of a form, encoded in hex
+      (any case) or base64 (standard or URL-safe, padded or not), are found;
+    - SHA-256, SHA-1 and MD5 of the UTF-8 bytes of every substring of 4 characters or
+      more of every form, looked up as hex (any case, with or without a prefix such
+      as ``sha256:``), as base64 (standard or URL-safe, padded or not), and as any
+      16-hex window of a digest (kinds ``sha256``, ``sha1``, ``md5``).
 
     ``repr`` never shows a needle: pytest may print it when a test fails.
     """
 
-    __slots__ = ("_b64", "_forms", "_grams", "_hex", "_wholes", "_windows")
+    __slots__ = ("_digests", "_forms", "_grams", "_wholes")
 
     def __init__(self, values: Mapping[str, str], vocabulary: Iterable[str]) -> None:
         if not values or any(
@@ -778,17 +893,6 @@ class LeakNeedles:
             for form in folded
             for start in range(len(form) - LEAK_MIN_FRAGMENT + 1)
         }
-        words = [word.casefold() for word in (*LEAK_BASE_VOCABULARY, *vocabulary)]
-        if any(gram in word for gram in grams for word in words):
-            pytest.fail(
-                "leak search precondition: a needle 4-gram occurs in the fixed"
-                " vocabulary, change the prompt",
-                pytrace=False,
-            )
-        hashed: set[str] = set()
-        for form in forms:
-            hashed.update(_substrings(form))
-        digests = [hashlib.sha256(text.encode("utf-8")).digest() for text in hashed]
         self._forms = tuple(folded)
         self._grams = frozenset(grams)
         self._wholes = tuple(
@@ -798,28 +902,32 @@ class LeakNeedles:
                 for form in (value, _accent_free(value))
             )
         )
-        self._hex = frozenset(digest.hex() for digest in digests)
-        self._b64 = frozenset(
-            base64.b64encode(digest).decode("ascii")[:LEAK_SHA256_BASE64]
-            for digest in digests
-        )
-        mask = (1 << (4 * LEAK_HEX_WINDOW)) - 1
-        windows: list[int] = []
-        for digest in digests:
-            number = int.from_bytes(digest, "big")
-            windows.extend(
-                (number >> shift) & mask
-                for shift in range(0, 4 * (LEAK_SHA256_HEX - LEAK_HEX_WINDOW) + 1, 4)
+        originals = [*LEAK_BASE_VOCABULARY, *vocabulary]
+        words = [word.casefold() for word in originals]
+        # Also the encoded needles: a vocabulary word that decodes (hex or base64, as
+        # written: base64 is case-sensitive) to a needle fragment would be a false hit.
+        if any(gram in word for gram in grams for word in words) or any(
+            self.longest_encoded(word, "all") for word in originals
+        ):
+            pytest.fail(
+                "leak search precondition: a needle 4-gram occurs in the fixed"
+                " vocabulary, change the prompt",
+                pytrace=False,
             )
-        windows.sort()
-        self._windows = array("Q", windows)
+        hashed: set[bytes] = set()
+        for form in forms:
+            hashed.update(text.encode("utf-8") for text in _substrings(form))
+        self._digests = tuple(
+            (kind, _DigestNeedles([algorithm(data) for data in hashed]))
+            for kind, algorithm in LEAK_DIGESTS
+        )
 
     def __repr__(self) -> str:
         return "LeakNeedles(<redacted>)"
 
     @property
     def digest_count(self) -> int:
-        return len(self._hex)
+        return sum(digests.count for _, digests in self._digests)
 
     def has_fragment(self, text: str) -> bool:
         """Whether ``text`` holds a needle 4-gram, case ignored."""
@@ -827,6 +935,14 @@ class LeakNeedles:
         return any(
             folded[start : start + LEAK_MIN_FRAGMENT] in self._grams
             for start in range(len(folded) - LEAK_MIN_FRAGMENT + 1)
+        )
+
+    def holds_needle(self, text: str) -> bool:
+        """Whether any search (fragment, decoded hex or base64, digest) hits it."""
+        return bool(
+            self.longest_fragment(text, "all")[0]
+            or self.longest_encoded(text, "all")
+            or self.longest_digests(text)
         )
 
     def longest_fragment(self, text: str, fragments: LeakFragments) -> tuple[int, bool]:
@@ -849,31 +965,28 @@ class LeakNeedles:
         whole = longest > 0 and any(value in folded for value in self._wholes)
         return longest, whole
 
-    def _has_window(self, window: str) -> bool:
-        value = int(window, 16)
-        index = bisect.bisect_left(self._windows, value)
-        return index < len(self._windows) and self._windows[index] == value
+    def longest_encoded(self, text: str, fragments: LeakFragments) -> dict[str, int]:
+        """By kind (``hex``, ``base64``), the longest needle fragment, in characters,
+        in the decoded runs of ``text``. ``none`` searches nothing (fragment search)."""
+        found: dict[str, int] = {}
+        if fragments == "none":
+            return found
+        for kind, decoded in _decoded_runs(text):
+            length, _ = self.longest_fragment(decoded, "all")
+            if length > found.get(kind, 0):
+                found[kind] = length
+        return found
 
-    def longest_digest(self, text: str) -> int:
-        """Length of the longest SHA-256 token of a needle in ``text``: 64 (hex), 43
-        (base64) or 16 (any 16-hex window of a digest); 0 if none."""
-        found = 0
-        for run in _LEAK_HEX_RUN.findall(text):
-            folded = run.lower()
-            for start in range(len(folded) - LEAK_SHA256_HEX + 1):
-                if folded[start : start + LEAK_SHA256_HEX] in self._hex:
-                    return LEAK_SHA256_HEX
-            if found < LEAK_HEX_WINDOW:
-                for start in range(len(folded) - LEAK_HEX_WINDOW + 1):
-                    if self._has_window(folded[start : start + LEAK_HEX_WINDOW]):
-                        found = LEAK_HEX_WINDOW
-                        break
-        for run in _LEAK_BASE64_RUN.findall(text):
-            standard = run.translate(_LEAK_URLSAFE)
-            for start in range(len(standard) - LEAK_SHA256_BASE64 + 1):
-                if standard[start : start + LEAK_SHA256_BASE64] in self._b64:
-                    found = max(found, LEAK_SHA256_BASE64)
-                    break
+    def longest_digests(self, text: str) -> dict[str, int]:
+        """By kind (``sha256``, ``sha1``, ``md5``), the length of the longest digest
+        token of a needle in ``text``."""
+        hex_runs = _LEAK_HEX_RUN.findall(text)
+        b64_runs = _LEAK_BASE64_RUN.findall(text)
+        found: dict[str, int] = {}
+        for kind, digests in self._digests:
+            length = digests.longest(hex_runs, b64_runs)
+            if length:
+                found[kind] = length
         return found
 
 
@@ -882,8 +995,9 @@ class LeakHaystack:
     """One place searched: ``where`` (table or ``verify``), ``column``, ``row``.
 
     ``fragments`` says whether fragments are searched (``all``, or ``none`` for a
-    value checked equal to a recomputed hash); SHA-256 tokens, 16-hex windows
-    included, are always searched. ``repr`` leaves the text out.
+    value checked equal to a recomputed hash, which also skips the decoded hex and
+    base64); digest tokens, 16-hex windows included, are always searched. ``repr``
+    leaves the text out.
     """
 
     where: str
@@ -895,8 +1009,10 @@ class LeakHaystack:
 
 @dataclass(frozen=True)
 class LeakHit:
-    """A needle found: where, and the kind (``value``, ``fragment``, ``sha256``) and
-    length of the longest match. Never the matched text."""
+    """A needle found: where, and the kind (``value``, ``fragment``, ``hex``,
+    ``base64``, ``sha256``, ``sha1``, ``md5``) and length of the longest match (in
+    clear characters for a fragment, in encoded characters for a digest). Never the
+    matched text."""
 
     where: str
     column: str
@@ -921,9 +1037,12 @@ def leak_search(
         length, whole = needles.longest_fragment(stack.text, stack.fragments)
         if length:
             hits.append(LeakHit(*place, "value" if whole else "fragment", length))
-        digest = needles.longest_digest(stack.text)
-        if digest:
-            hits.append(LeakHit(*place, "sha256", digest))
+        for kind, encoded in needles.longest_encoded(
+            stack.text, stack.fragments
+        ).items():
+            hits.append(LeakHit(*place, kind, encoded))
+        for kind, digest in needles.longest_digests(stack.text).items():
+            hits.append(LeakHit(*place, kind, digest))
     return tuple(hits)
 
 
