@@ -63,6 +63,8 @@ jobs:
       - run: uv run mypy --strict -p jalonia.tracechain
       - run: uv run mypy --strict scripts
         if: ${{ !cancelled() }}
+      - run: uv run mypy --strict examples
+        if: ${{ !cancelled() }}
 
   tests-linux:
     name: tests-linux (pg ${{ matrix.pg }})
