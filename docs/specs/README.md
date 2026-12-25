@@ -9,7 +9,8 @@ Updated by the orchestration at every PR. The code-reviewer checks that this fil
 | tracechain/s02-format-and-hash | Done | `tracechain/s02-format-and-hash/plan.md` | Yes | #5 |
 | tracechain/s03-storage-and-append | Done | `tracechain/s03-storage-and-append/plan.md` | Yes | #7 |
 | tracechain/s04-verify | Done | `tracechain/s04-verify/plan.md` | Yes | #8 |
-| tracechain/s05-example-and-docs | In review | `tracechain/s05-example-and-docs/plan.md` | Yes | (this PR) |
+| tracechain/s05-example-and-docs | Done | `tracechain/s05-example-and-docs/plan.md` | Yes | #9 |
 | ci/docs-only-skip (no spec) | Done | `ci/docs-only-skip/plan.md` | No | #6 |
+| ci/postgres-versions (no spec) | In review | `ci/postgres-versions/plan.md` | Yes | (this PR) |
 
 Statuses: Spec written, Plan in review, Plan validated, In progress, In review, Done.

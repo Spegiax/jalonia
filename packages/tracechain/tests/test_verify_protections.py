@@ -541,13 +541,6 @@ OTHER_CASES += [
 CASES = trigger_cases() + OTHER_CASES
 
 
-def server_version(conn: PgConnection) -> int:
-    row = conn.execute("SELECT pg_catalog.current_setting('server_version_num')")
-    value = row.fetchone()
-    assert value is not None
-    return int(str(value[0]))
-
-
 def apply_all(conn: PgConnection, statements: list[str]) -> None:
     for statement in statements:
         conn.execute(statement)
@@ -601,9 +594,13 @@ def test_tc33_writer_maintain_is_reported(
     pg_admin: PgConnection,
     writer_journal: Journal,
     chain_check: ChainCheck,
+    pg_server_version: int,
 ) -> None:
-    if server_version(pg_admin) < 170000:
-        pytest.skip("MAINTAIN exists from PostgreSQL 17")
+    if pg_server_version < 170000:
+        pytest.skip(
+            f"MAINTAIN exists from PostgreSQL 17,"
+            f" server_version_num {pg_server_version}"
+        )
     append_entries(writer_journal, 10)
     assert chain_check() == 10
     pg_admin.execute(f"GRANT MAINTAIN ON {TABLE} TO tracechain_writer")
@@ -616,9 +613,13 @@ def test_tc33_writer_member_of_pg_maintain_is_reported(
     pg_admin: PgConnection,
     writer_journal: Journal,
     chain_check: ChainCheck,
+    pg_server_version: int,
 ) -> None:
-    if server_version(pg_admin) < 170000:
-        pytest.skip("pg_maintain exists from PostgreSQL 17")
+    if pg_server_version < 170000:
+        pytest.skip(
+            f"pg_maintain exists from PostgreSQL 17,"
+            f" server_version_num {pg_server_version}"
+        )
     append_entries(writer_journal, 10)
     assert chain_check() == 10
     pg_admin.execute("GRANT pg_maintain TO tracechain_writer")

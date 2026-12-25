@@ -9,6 +9,7 @@ because pytest prints the arguments of any failing test or fixture.
 
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -32,11 +33,15 @@ from psycopg.abc import Params, Query
 from psycopg.conninfo import make_conninfo
 
 DSN_VARIABLE = "TRACECHAIN_TEST_DSN"
+# Set by the CI to the major version of its matrix entry; unset in a local run, where
+# the server version is not checked (ci/postgres-versions review.md).
+PG_MAJOR_VARIABLE = "TRACECHAIN_TEST_PG_MAJOR"
 DB_FIXTURES = frozenset(
     {
         "pg_dsn",
         "pg_conn",
         "pg_admin",
+        "pg_server_version",
         "apply_schema",
         "pg_tracechain",
         "pg_writer",
@@ -240,6 +245,56 @@ def login_dsn(base: RedactedDsn, user: str, password: str) -> RedactedDsn:
         raise pytest.fail.Exception(
             f"cannot build the DSN of {user} ({type(error).__name__})", pytrace=False
         ) from None
+
+
+def expected_pg_major() -> int | None:
+    """The major version the CI expects, None when the variable is not set.
+
+    Deny by default: a variable that is set but not a two-digit major fails.
+    """
+    value = os.environ.get(PG_MAJOR_VARIABLE)
+    if value is None:
+        return None
+    if not re.fullmatch(r"[1-9][0-9]", value):
+        raise pytest.fail.Exception(
+            f"{PG_MAJOR_VARIABLE} must be a two-digit major version", pytrace=False
+        )
+    return int(value)
+
+
+def check_server_version(version: int) -> int:
+    """``version`` (server_version_num), refused when it differs from the CI major."""
+    expected = expected_pg_major()
+    if expected is not None and version // 10000 != expected:
+        raise pytest.fail.Exception(
+            f"the test server is PostgreSQL {version // 10000},"
+            f" {PG_MAJOR_VARIABLE} says {expected}",
+            pytrace=False,
+        )
+    return version
+
+
+@pytest.fixture
+def pg_version_check() -> Callable[[int], int]:
+    """``check_server_version``, for the tests of the check itself (no database)."""
+    return check_server_version
+
+
+@pytest.fixture
+def pg_server_version(pg_admin: PgConnection) -> int:
+    """server_version_num of the test server, equal to the CI major when it is set.
+
+    Every version-dependent skip reads the version here, so a skip below 17 is only
+    possible on the server the CI matrix entry names.
+    """
+    row = pg_admin.execute(
+        "SELECT pg_catalog.current_setting('server_version_num')::integer"
+    ).fetchone()
+    if row is None or type(row[0]) is not int:
+        raise pytest.fail.Exception(
+            "server_version_num is not an integer", pytrace=False
+        )
+    return check_server_version(row[0])
 
 
 @pytest.fixture
