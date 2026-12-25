@@ -1,0 +1,422 @@
+"""Unit tests of the leak search of TC-34 (s06, ST2), with no database.
+
+The search lives in conftest.py and is reached through the ``leak_needles`` and
+``leak_parts`` fixtures (tests cannot import conftest). These tests cover what no
+entry accepted by format 1 can carry: a leak in the output of verify, uppercase hex
+and base64 digests, the precondition on the prompt, the catalogue checks and the
+labels. Every value is fictional (rule 1); no assert prints a needle or a hit (E03).
+"""
+
+import base64
+import hashlib
+import subprocess
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Protocol
+
+import pytest
+
+NAME = "Camille Nerval"
+EMAIL = "camille.nerval@exemple.test"
+IBAN = "FR76 9999 9000 4700 0314 1592 648"
+SENTENCE = "Merci de rembourser ma commande annulée puis d'effacer mes données."
+PROMPT = f"Bonjour, je suis {NAME} ({EMAIL}). Mon IBAN est {IBAN}. {SENTENCE}"
+VALUES = {
+    "name": NAME,
+    "email": EMAIL,
+    "iban": IBAN,
+    "sentence": SENTENCE,
+    "prompt": PROMPT,
+}
+VOCABULARY = ("agent:support", "crm.lookup", "TOOL_TIMEOUT")
+PRECONDITION = (
+    "leak search precondition: a needle 4-gram occurs in the fixed vocabulary,"
+    " change the prompt"
+)
+
+
+class Needles(Protocol):
+    def has_fragment(self, text: str) -> bool: ...
+
+
+class Hit(Protocol):
+    @property
+    def where(self) -> str: ...
+    @property
+    def column(self) -> str: ...
+    @property
+    def row(self) -> str: ...
+    @property
+    def kind(self) -> str: ...
+    @property
+    def length(self) -> int: ...
+    @property
+    def label(self) -> str: ...
+
+
+class Parts(Protocol):
+    @property
+    def haystack(self) -> Callable[..., object]: ...
+    @property
+    def search(self) -> Callable[[Needles, Iterable[object]], tuple[Hit, ...]]: ...
+    @property
+    def check_catalogue(
+        self,
+    ) -> Callable[
+        [Sequence[tuple[str, str]], Mapping[str, Sequence[tuple[str, str]]]],
+        list[str],
+    ]: ...
+    @property
+    def verify_haystacks(
+        self,
+    ) -> Callable[[subprocess.CompletedProcess[str], str | None], list[object]]: ...
+
+
+NeedlesFactory = Callable[[Mapping[str, str], Iterable[str]], Needles]
+
+
+@pytest.fixture
+def needles(leak_needles: NeedlesFactory) -> Needles:
+    return leak_needles(VALUES, VOCABULARY)
+
+
+def _hits(
+    parts: Parts, needles: Needles, text: str, **options: object
+) -> list[tuple[str, int]]:
+    """(kind, length) of each hit in one haystack named ``t.c[1]``."""
+    stack = parts.haystack("t", "c", "1", text, **options)
+    return [(hit.kind, hit.length) for hit in parts.search(needles, [stack])]
+
+
+def _expect(found: list[tuple[str, int]], expected: list[tuple[str, int]]) -> None:
+    if found != expected:
+        pytest.fail(
+            f"the search gave {len(found)} hits, kinds"
+            f" {[kind for kind, _ in found]}, lengths {[n for _, n in found]}",
+            pytrace=False,
+        )
+
+
+# Fragments.
+
+
+def test_fragment_of_four_characters_is_found(
+    leak_parts: Parts, needles: Needles
+) -> None:
+    _expect(_hits(leak_parts, needles, "zz-nerv-zz"), [("fragment", 4)])
+
+
+def test_fragment_of_three_characters_is_not_a_hit(
+    leak_parts: Parts, needles: Needles
+) -> None:
+    _expect(_hits(leak_parts, needles, "zz-ner-zz"), [])
+
+
+def test_longest_fragment_is_reported(leak_parts: Parts, needles: Needles) -> None:
+    _expect(_hits(leak_parts, needles, "zz-camille.nerval-zz"), [("fragment", 14)])
+
+
+def test_search_ignores_case(leak_parts: Parts, needles: Needles) -> None:
+    _expect(_hits(leak_parts, needles, "zz-CAMILLE.NERVAL-zz"), [("fragment", 14)])
+
+
+def test_whole_value_is_reported_as_value(leak_parts: Parts, needles: Needles) -> None:
+    _expect(
+        _hits(leak_parts, needles, f"zz {EMAIL.upper()} zz"),
+        [("value", len(EMAIL))],
+    )
+
+
+def test_accent_free_form_is_searched(leak_parts: Parts, needles: Needles) -> None:
+    # Without the accent-free form only "annul" (5 characters) would match.
+    _expect(_hits(leak_parts, needles, "zz-annulee-zz"), [("fragment", 7)])
+
+
+def test_compact_iban_is_searched(leak_parts: Parts, needles: Needles) -> None:
+    compact = IBAN.replace(" ", "")
+    _expect(_hits(leak_parts, needles, f"zz{compact}zz"), [("fragment", len(compact))])
+
+
+def test_ts_mode_skips_fragments_of_digits_only(
+    leak_parts: Parts, needles: Needles
+) -> None:
+    _expect(_hits(leak_parts, needles, "3141", fragments="not_digits"), [])
+    _expect(_hits(leak_parts, needles, "3141"), [("fragment", 4)])
+    _expect(
+        _hits(leak_parts, needles, "zz-nerval-zz", fragments="not_digits"),
+        [("fragment", 6)],
+    )
+
+
+def test_exempt_mode_skips_fragments_only(leak_parts: Parts, needles: Needles) -> None:
+    _expect(_hits(leak_parts, needles, "zz-nerval-zz", fragments="none"), [])
+    digest = hashlib.sha256(EMAIL.encode("utf-8")).hexdigest()
+    _expect(
+        _hits(leak_parts, needles, "sha256:" + digest, fragments="none"),
+        [("sha256", 64)],
+    )
+
+
+# SHA-256.
+
+
+def _sha(text: str) -> bytes:
+    return hashlib.sha256(text.encode("utf-8")).digest()
+
+
+DIGEST_FORMS: dict[str, Callable[[bytes], str]] = {
+    "hex-lower": lambda digest: digest.hex(),
+    "hex-upper": lambda digest: digest.hex().upper(),
+    "hex-prefixed": lambda digest: "sha256:" + digest.hex(),
+    "base64-standard": lambda digest: base64.b64encode(digest).decode("ascii"),
+    "base64-urlsafe": lambda digest: base64.urlsafe_b64encode(digest).decode("ascii"),
+    "base64-unpadded": lambda digest: (
+        base64.b64encode(digest).decode("ascii").rstrip("=")
+    ),
+}
+DIGEST_LENGTHS = {"hex-lower": 64, "hex-upper": 64, "hex-prefixed": 64}
+
+
+@pytest.mark.parametrize("form", list(DIGEST_FORMS))
+def test_sha256_of_a_value_is_found_in_every_form(
+    form: str, leak_parts: Parts, needles: Needles
+) -> None:
+    text = DIGEST_FORMS[form](_sha(EMAIL))
+    found = [kind_length for kind_length in _hits(leak_parts, needles, text)]
+    if ("sha256", DIGEST_LENGTHS.get(form, 43)) not in found:
+        pytest.fail(f"the digest in form {form} was not found", pytrace=False)
+
+
+SHA_SOURCES: dict[str, str] = {
+    "four-gram": "nerv",
+    "casefolded-name": NAME.casefold(),
+    "original-name": NAME,
+    "compact-iban": IBAN.replace(" ", ""),
+    "email-local-part": EMAIL.split("@")[0],
+    "accent-free-sentence": "Merci de rembourser ma commande annulee puis d'effacer"
+    " mes donnees.",
+    "whole-prompt": PROMPT,
+}
+
+
+@pytest.mark.parametrize("source", list(SHA_SOURCES))
+def test_sha256_of_every_substring_form_is_found(
+    source: str, leak_parts: Parts, needles: Needles
+) -> None:
+    text = _sha(SHA_SOURCES[source]).hex()
+    if ("sha256", 64) not in _hits(leak_parts, needles, text):
+        pytest.fail(f"the digest of {source} was not found", pytrace=False)
+
+
+def test_sha256_of_three_characters_is_not_a_hit(
+    leak_parts: Parts, needles: Needles
+) -> None:
+    _expect(_hits(leak_parts, needles, _sha("ner").hex()), [])
+
+
+def test_truncated_digest_is_found_in_a_hex_window_column(
+    leak_parts: Parts, needles: Needles
+) -> None:
+    digest = _sha(EMAIL).hex()
+    for start in (0, 10, 48):
+        window = "z" + digest[start : start + 16] + "z"
+        _expect(_hits(leak_parts, needles, window, hex_windows=True), [("sha256", 16)])
+    _expect(_hits(leak_parts, needles, "z" + digest[:15] + "z", hex_windows=True), [])
+
+
+def test_truncated_digest_is_not_looked_up_elsewhere(
+    leak_parts: Parts, needles: Needles
+) -> None:
+    # Q-6: the 16-hex windows are looked up in the columns a caller fills with hex.
+    _expect(_hits(leak_parts, needles, "z" + _sha(EMAIL).hex()[:16] + "z"), [])
+
+
+# Precondition and needles.
+
+
+def test_precondition_fails_on_a_prompt_that_collides_with_the_vocabulary(
+    leak_needles: NeedlesFactory,
+) -> None:
+    # "requete" shares the 4-gram "requ" with the action "tool.requested".
+    for values, vocabulary in (
+        ({"sentence": "une requete de remboursement"}, VOCABULARY),
+        ({"name": NAME}, (*VOCABULARY, "user:nerval")),
+    ):
+        try:
+            leak_needles(values, vocabulary)
+        except pytest.fail.Exception as error:
+            if str(error) != PRECONDITION:
+                pytest.fail("the precondition failed with another message")
+        else:
+            pytest.fail("the precondition accepted a colliding prompt")
+
+
+@pytest.mark.parametrize("values", [{}, {"short": "abc"}], ids=["empty", "short"])
+def test_needles_refuse_an_empty_or_short_value(
+    values: dict[str, str], leak_needles: NeedlesFactory
+) -> None:
+    with pytest.raises(pytest.fail.Exception):
+        leak_needles(values, VOCABULARY)
+
+
+def test_labels_and_reprs_hold_no_matched_text(
+    leak_parts: Parts, needles: Needles
+) -> None:
+    stack = leak_parts.haystack(
+        "tracechain.tracechain_entries", "attrs", "5", PROMPT, hex_windows=True
+    )
+    hits = leak_parts.search(needles, [stack])
+    if not hits:
+        pytest.fail("the prompt itself gave no hit")
+    shown = [repr(needles), repr(stack), *(hit.label for hit in hits)]
+    shown.extend(repr(hit) for hit in hits)
+    if any(needles.has_fragment(text) for text in shown):
+        pytest.fail("a label or a repr holds a fragment of the prompt")
+
+
+def test_search_refuses_a_haystack_that_is_not_text(
+    leak_parts: Parts, needles: Needles
+) -> None:
+    stack = leak_parts.haystack("t", "c", "1", b"nerval")
+    with pytest.raises(pytest.fail.Exception):
+        leak_parts.search(needles, [stack])
+
+
+# Catalogue (deny by default).
+
+ENTRIES_COLUMNS = [("seq", "bigint"), ("attrs", "jsonb"), ("ts", "text")]
+
+
+def test_catalogue_reads_tables_and_skips_indexes_and_sequences(
+    leak_parts: Parts,
+) -> None:
+    tables = leak_parts.check_catalogue(
+        [("entries", "r"), ("entries_pkey", "i"), ("parted", "p"), ("counter", "S")],
+        {"entries": ENTRIES_COLUMNS, "parted": [("n", "integer"), ("m", "smallint")]},
+    )
+    if tables != ["entries", "parted"]:
+        pytest.fail("the catalogue check did not keep exactly the two tables")
+
+
+@pytest.mark.parametrize("kind", ["v", "m", "f", "c", "t", "x"])
+def test_catalogue_refuses_an_unknown_relation_kind(
+    kind: str, leak_parts: Parts
+) -> None:
+    with pytest.raises(pytest.fail.Exception):
+        leak_parts.check_catalogue(
+            [("entries", "r"), ("other", kind)], {"entries": ENTRIES_COLUMNS}
+        )
+
+
+@pytest.mark.parametrize(
+    "column_type", ["bytea", "character varying", "json", "numeric", "text[]"]
+)
+def test_catalogue_refuses_a_column_type_outside_the_list(
+    column_type: str, leak_parts: Parts
+) -> None:
+    with pytest.raises(pytest.fail.Exception):
+        leak_parts.check_catalogue(
+            [("entries", "r")], {"entries": [*ENTRIES_COLUMNS, ("blob", column_type)]}
+        )
+
+
+@pytest.mark.parametrize(
+    ("relations", "columns"),
+    [
+        ([], {}),
+        ([("entries_pkey", "i")], {}),
+        ([("entries", "r")], {}),
+        ([("entries", "r")], {"entries": []}),
+    ],
+    ids=["no-relation", "index-only", "no-column-list", "empty-column-list"],
+)
+def test_catalogue_refuses_no_table_or_no_column(
+    relations: list[tuple[str, str]],
+    columns: dict[str, list[tuple[str, str]]],
+    leak_parts: Parts,
+) -> None:
+    with pytest.raises(pytest.fail.Exception):
+        leak_parts.check_catalogue(relations, columns)
+
+
+# Output of verify.
+
+LAST_HASH = "sha256:" + ("31415926" * 8)
+VALID_LINE = (
+    '{"result":"ok","entries":5,"last_seq":5,"last_entry_hash":"' + LAST_HASH + '"}\n'
+)
+
+
+def _verify_hits(
+    parts: Parts, needles: Needles, stdout: str, stderr: str, last: str | None
+) -> list[tuple[str, str, str, str]]:
+    completed = subprocess.CompletedProcess(["tracechain", "verify"], 0, stdout, stderr)
+    stacks = parts.verify_haystacks(completed, last)
+    return [
+        (hit.where, hit.column, hit.row, hit.kind)
+        for hit in parts.search(needles, stacks)
+    ]
+
+
+OUTPUT_LEAKS: dict[str, tuple[str, str, tuple[str, str, str, str]]] = {
+    "stdout-value": (
+        '{"result":"ok","entries":5,"note":"camille.nerval"}\n',
+        "",
+        ("verify", "stdout:note", "1", "fragment"),
+    ),
+    "stdout-key": (
+        '{"result":"ok","nerval":5}\n',
+        "",
+        ("verify", "stdout:key", "1", "fragment"),
+    ),
+    "stdout-duplicate-key": (
+        '{"result":"ok","result":"nerval"}\n',
+        "",
+        ("verify", "stdout:result", "1", "fragment"),
+    ),
+    "stdout-escaped": (
+        '{"result":"\\u006eerval"}\n',
+        "",
+        ("verify", "stdout:result", "1", "fragment"),
+    ),
+    "stdout-second-line": (
+        VALID_LINE + "Camille Nerval\n",
+        "",
+        ("verify", "stdout", "2", "value"),
+    ),
+    "stdout-nested": (
+        '{"result":{"who":"nerval"}}\n',
+        "",
+        ("verify", "stdout:result", "1", "fragment"),
+    ),
+    "stderr-value": (
+        "",
+        '{"result":"error","step":"connect","reason":"nerval"}\n',
+        ("verify", "stderr:reason", "1", "fragment"),
+    ),
+    "stderr-text": (
+        "",
+        "Traceback: camille.nerval@exemple.test\n",
+        ("verify", "stderr", "1", "value"),
+    ),
+}
+
+
+@pytest.mark.parametrize("leak_id", list(OUTPUT_LEAKS))
+def test_leak_in_the_output_of_verify_is_found(
+    leak_id: str, leak_parts: Parts, needles: Needles
+) -> None:
+    stdout, stderr, expected = OUTPUT_LEAKS[leak_id]
+    if expected not in _verify_hits(leak_parts, needles, stdout, stderr, LAST_HASH):
+        pytest.fail(f"the leak {leak_id} in the output of verify was missed")
+
+
+def test_last_entry_hash_is_exempt_only_when_checked(
+    leak_parts: Parts, needles: Needles
+) -> None:
+    # LAST_HASH holds digits of the IBAN: a fragment hit unless it is the checked hash.
+    if _verify_hits(leak_parts, needles, VALID_LINE, "", LAST_HASH):
+        pytest.fail("the checked last_entry_hash gave a hit")
+    expected = ("verify", "stdout:last_entry_hash", "1", "fragment")
+    for last in (None, "sha256:" + "ab" * 32):
+        if expected not in _verify_hits(leak_parts, needles, VALID_LINE, "", last):
+            pytest.fail("an unchecked last_entry_hash was exempt")
