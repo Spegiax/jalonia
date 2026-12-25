@@ -65,12 +65,23 @@ jobs:
         if: ${{ !cancelled() }}
 
   tests-linux:
+    name: tests-linux (pg ${{ matrix.pg }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pg: 16
+            image: postgres:16.16-trixie@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+          - pg: 17
+            image: postgres:17.12-trixie@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+          - pg: 18
+            image: postgres:18.7-trixie@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     services:
       postgres:
-        # Same reference as deploy/docker-compose.yml.
-        image: postgres:18.7-trixie@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+        # The pg 18 reference is the one of deploy/docker-compose.yml (D80: 16 or later).
+        image: ${{ matrix.image }}
         env:
           # Literal throwaway value: protects only an ephemeral database reachable from this job. Sole exception to rule 7 (S01-Q5).
           POSTGRES_PASSWORD: ci-throwaway-password
@@ -119,12 +130,23 @@ jobs:
         if: ${{ !cancelled() }}
 
   slow-linux:
+    name: slow-linux (pg ${{ matrix.pg }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pg: 16
+            image: postgres:16.16-trixie@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+          - pg: 17
+            image: postgres:17.12-trixie@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+          - pg: 18
+            image: postgres:18.7-trixie@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     services:
       postgres:
-        # Same reference as deploy/docker-compose.yml.
-        image: postgres:18.7-trixie@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+        # The pg 18 reference is the one of deploy/docker-compose.yml (D80: 16 or later).
+        image: ${{ matrix.image }}
         env:
           # Literal throwaway value: protects only an ephemeral database reachable from this job. Sole exception to rule 7 (S01-Q5).
           POSTGRES_PASSWORD: ci-throwaway-password

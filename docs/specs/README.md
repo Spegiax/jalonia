@@ -11,5 +11,6 @@ Updated by the orchestration at every PR. The code-reviewer checks that this fil
 | tracechain/s04-verify | Spec written | - | To decide at plan review | - |
 | tracechain/s05-example-and-docs | Spec written | - | To decide at plan review | - |
 | ci/docs-only-skip (no spec) | Done | `ci/docs-only-skip/plan.md` | No | #6 |
+| ci/postgres-versions (no spec) | In review | `ci/postgres-versions/plan.md` | To decide at the PR | (this PR) |
 
 Statuses: Spec written, Plan in review, Plan validated, In progress, In review, Done.
