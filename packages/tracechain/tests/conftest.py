@@ -7,22 +7,31 @@ error and its text. ``pg_dsn`` hands out a ``RedactedDsn``, never the raw string
 because pytest prints the arguments of any failing test or fixture.
 """
 
+import base64
+import bisect
+import functools
+import hashlib
 import json
 import os
 import re
 import secrets
 import subprocess
 import sys
-from collections.abc import Callable, Generator
-from dataclasses import dataclass
+import unicodedata
+from array import array
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import NoReturn, final
+from typing import Literal, NoReturn, final
 
 import psycopg
 import pytest
 from jalonia.tracechain import (
+    ACTIONS,
+    ATTRS_KEYS,
     GENESIS_PREV_HASH,
     HASHED_FIELDS,
+    STATUSES,
     CanonicalFormError,
     Journal,
     compute_entry_hash,
@@ -655,3 +664,709 @@ def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
         terminalreporter.section("TC-32 verify duration at 100,000 entries")
         for line in lines:
             terminalreporter.write_line(line)
+
+
+# Leak search (s06, TC-34; D04, D73). A needle is the fictional prompt held by a test
+# agent, one of its values or a normalised form of them; a haystack is one stored value
+# or one part of the output of verify. The search reports where a needle is found and
+# how (kind and length), never the matched text, so a failure message cannot repeat
+# the content it detected (rule 2, E03).
+LEAK_MIN_FRAGMENT = 4
+LEAK_SCHEMA = "tracechain"
+LEAK_ENTRIES_TABLE = "tracechain_entries"
+LEAK_ENTRIES_COLUMNS = (*HASHED_FIELDS, "entry_hash")
+# Relation kinds of pg_class: tables are read, indexes and sequences hold nothing a
+# caller wrote and are skipped on purpose; any other kind fails the search.
+LEAK_READ_KINDS = frozenset({"r", "p"})
+LEAK_SKIPPED_KINDS = frozenset({"i", "S"})
+# Column types read as text. Any other type (bytea, which casts to \x hex) fails.
+LEAK_COLUMN_TYPES = frozenset({"text", "integer", "bigint", "smallint", "jsonb"})
+# Every 16-hex window of every digest is looked up in every value (truncated hash,
+# Q-6 widened after review).
+LEAK_HEX_WINDOW = 16
+# Fixed words that may appear in any stored value or in the output of verify. A needle
+# 4-gram found here would be a false hit, so it fails the precondition instead.
+LEAK_BASE_VOCABULARY = (
+    *sorted(ACTIONS),
+    *sorted(STATUSES),
+    *sorted(ATTRS_KEYS),
+    "sha256:",
+    "result",
+    "entries",
+    "last_seq",
+    "last_entry_hash",
+    "anomaly",
+    "error",
+    "null",
+    "true",
+    "false",
+)
+
+# Kinds of relations that can hold data written by someone; outside the schema
+# tracechain, one of them in a schema other than the system ones fails the search.
+LEAK_DATA_KINDS = frozenset({"r", "p", "v", "m", "f"})
+LEAK_SYSTEM_SCHEMAS = frozenset({"pg_catalog", "information_schema", "pg_toast"})
+
+LeakFragments = Literal["all", "none"]
+_LEAK_HEX_RUN = re.compile(r"[0-9a-fA-F]+", re.ASCII)
+_LEAK_BASE64_RUN = re.compile(r"[A-Za-z0-9+/_-]+", re.ASCII)
+_LEAK_URLSAFE = str.maketrans("-_", "+/")
+
+
+def _accent_free(text: str) -> str:
+    """``text`` in NFKD form with the combining marks removed (Q-1)."""
+    return "".join(
+        char
+        for char in unicodedata.normalize("NFKD", text)
+        if not unicodedata.combining(char)
+    )
+
+
+def _leak_forms(value: str) -> list[str]:
+    """``value`` and its normalised forms: casefolded, accent-free, no whitespace, and
+    for an email its local part and domain apart."""
+    bases = [value, _accent_free(value)]
+    if "@" in value:
+        for base in list(bases):
+            bases.extend(base.split("@"))
+    forms: list[str] = []
+    for base in bases:
+        for form in (base, "".join(base.split())):
+            forms.extend((form, form.casefold()))
+    return list(dict.fromkeys(form for form in forms if form))
+
+
+def _substrings(text: str) -> set[str]:
+    """Every substring of ``text`` of ``LEAK_MIN_FRAGMENT`` characters or more."""
+    return {
+        text[start:end]
+        for start in range(len(text))
+        for end in range(start + LEAK_MIN_FRAGMENT, len(text) + 1)
+    }
+
+
+def _md5(data: bytes) -> bytes:
+    return hashlib.md5(data, usedforsecurity=False).digest()
+
+
+def _sha1(data: bytes) -> bytes:
+    return hashlib.sha1(data, usedforsecurity=False).digest()
+
+
+def _sha256(data: bytes) -> bytes:
+    return hashlib.sha256(data).digest()
+
+
+# The digests looked up, by hit kind. Only these three (Victor, 2026-12-25).
+LEAK_DIGESTS: tuple[tuple[str, Callable[[bytes], bytes]], ...] = (
+    ("sha256", _sha256),
+    ("sha1", _sha1),
+    ("md5", _md5),
+)
+
+
+@final
+class _DigestNeedles:
+    """The digests of one algorithm: whole hex (any case), the base64 text without
+    padding (standard; URL-safe is translated first), and every 16-hex window, kept
+    as a sorted array of 64-bit integers looked up by bisection."""
+
+    __slots__ = ("_b64", "_b64_length", "_hex", "_hex_length", "_windows")
+
+    def __init__(self, digests: Sequence[bytes]) -> None:
+        size = len(digests[0])
+        self._hex_length = 2 * size
+        self._b64_length = -(-4 * size // 3)
+        self._hex = frozenset(digest.hex() for digest in digests)
+        self._b64 = frozenset(
+            base64.b64encode(digest).decode("ascii")[: self._b64_length]
+            for digest in digests
+        )
+        mask = (1 << (4 * LEAK_HEX_WINDOW)) - 1
+        windows: list[int] = []
+        for digest in digests:
+            number = int.from_bytes(digest, "big")
+            windows.extend(
+                (number >> shift) & mask
+                for shift in range(0, 4 * (self._hex_length - LEAK_HEX_WINDOW) + 1, 4)
+            )
+        windows.sort()
+        self._windows = array("Q", windows)
+
+    @property
+    def count(self) -> int:
+        return len(self._hex)
+
+    def _has_window(self, window: str) -> bool:
+        value = int(window, 16)
+        index = bisect.bisect_left(self._windows, value)
+        return index < len(self._windows) and self._windows[index] == value
+
+    def longest(self, hex_runs: Sequence[str], b64_runs: Sequence[str]) -> int:
+        """Length of the longest token found: the whole hex digest, its base64 text,
+        or 16 for a 16-hex window; 0 if none."""
+        found = 0
+        for run in hex_runs:
+            folded = run.lower()
+            for start in range(len(folded) - self._hex_length + 1):
+                if folded[start : start + self._hex_length] in self._hex:
+                    return self._hex_length
+            if found < LEAK_HEX_WINDOW:
+                for start in range(len(folded) - LEAK_HEX_WINDOW + 1):
+                    if self._has_window(folded[start : start + LEAK_HEX_WINDOW]):
+                        found = LEAK_HEX_WINDOW
+                        break
+        for run in b64_runs:
+            standard = run.translate(_LEAK_URLSAFE)
+            for start in range(len(standard) - self._b64_length + 1):
+                if standard[start : start + self._b64_length] in self._b64:
+                    found = max(found, self._b64_length)
+                    break
+        return found
+
+
+def _decoded_runs(text: str) -> list[tuple[str, str]]:
+    """(kind, text) of every hex run of ``text`` decoded at both nibble alignments and
+    of every base64 run (standard or URL-safe, padded or not) decoded at its four
+    alignments, as UTF-8 with replacement. A run too short to hold 4 bytes is left
+    out. Decoding the haystack finds the encoding of a needle at any offset and of
+    any length, which encoding the needles could not (base64 depends on alignment)."""
+    decoded: list[tuple[str, str]] = []
+    for run in _LEAK_HEX_RUN.findall(text):
+        for offset in (0, 1):
+            chunk = run[offset:]
+            chunk = chunk[: len(chunk) // 2 * 2]
+            if len(chunk) >= 2 * LEAK_MIN_FRAGMENT:
+                data = bytes.fromhex(chunk)
+                decoded.append(("hex", data.decode("utf-8", errors="replace")))
+    for run in _LEAK_BASE64_RUN.findall(text):
+        standard = run.translate(_LEAK_URLSAFE)
+        for offset in range(4):
+            chunk = standard[offset:]
+            rest = len(chunk) % 4
+            if rest == 1:
+                chunk = chunk[:-1]
+            elif rest:
+                chunk += "=" * (4 - rest)
+            if len(chunk) < 2 * LEAK_MIN_FRAGMENT:
+                continue
+            # The chunk holds only base64 characters and its length is a multiple of
+            # 4, so decoding cannot fail; if it ever did, the error would propagate.
+            data = base64.b64decode(chunk)
+            decoded.append(("base64", data.decode("utf-8", errors="replace")))
+    return decoded
+
+
+@final
+class LeakNeedles:
+    """What the leak search looks for, built once from the values of a prompt.
+
+    - fragments: every substring of 4 characters or more of every casefolded form;
+    - hex and base64 of the clear value: the hex and base64 runs of a haystack are
+      decoded and searched for fragments (kinds ``hex`` and ``base64``), so the
+      UTF-8 bytes of any substring of 4 characters or more of a form, encoded in hex
+      (any case) or base64 (standard or URL-safe, padded or not), are found;
+    - SHA-256, SHA-1 and MD5 of the UTF-8 bytes of every substring of 4 characters or
+      more of every form, looked up as hex (any case, with or without a prefix such
+      as ``sha256:``), as base64 (standard or URL-safe, padded or not), and as any
+      16-hex window of a digest (kinds ``sha256``, ``sha1``, ``md5``).
+
+    ``repr`` never shows a needle: pytest may print it when a test fails.
+    """
+
+    __slots__ = ("_digests", "_forms", "_grams", "_wholes")
+
+    def __init__(self, values: Mapping[str, str], vocabulary: Iterable[str]) -> None:
+        if not values or any(
+            type(value) is not str or len(value) < LEAK_MIN_FRAGMENT
+            for value in values.values()
+        ):
+            pytest.fail(
+                "every leak needle must be a text of 4 characters or more",
+                pytrace=False,
+            )
+        forms = [form for value in values.values() for form in _leak_forms(value)]
+        folded = list(dict.fromkeys(form.casefold() for form in forms))
+        grams = {
+            form[start : start + LEAK_MIN_FRAGMENT]
+            for form in folded
+            for start in range(len(form) - LEAK_MIN_FRAGMENT + 1)
+        }
+        self._forms = tuple(folded)
+        self._grams = frozenset(grams)
+        self._wholes = tuple(
+            dict.fromkeys(
+                form.casefold()
+                for value in values.values()
+                for form in (value, _accent_free(value))
+            )
+        )
+        originals = [*LEAK_BASE_VOCABULARY, *vocabulary]
+        words = [word.casefold() for word in originals]
+        if any(gram in word for gram in grams for word in words):
+            pytest.fail(
+                "leak search precondition: a needle 4-gram occurs in the fixed"
+                " vocabulary, change the prompt",
+                pytrace=False,
+            )
+        # Also the encoded needles: a vocabulary word that decodes (hex or base64, as
+        # written: base64 is case-sensitive) to a needle fragment would be a false hit.
+        if any(self.longest_encoded(word, "all") for word in originals):
+            pytest.fail(
+                "leak search precondition: a vocabulary word decodes (hex or base64)"
+                " to a needle fragment, change the prompt",
+                pytrace=False,
+            )
+        hashed: set[bytes] = set()
+        for form in forms:
+            hashed.update(text.encode("utf-8") for text in _substrings(form))
+        self._digests = tuple(
+            (kind, _DigestNeedles([algorithm(data) for data in hashed]))
+            for kind, algorithm in LEAK_DIGESTS
+        )
+
+    def __repr__(self) -> str:
+        return "LeakNeedles(<redacted>)"
+
+    @property
+    def digest_count(self) -> int:
+        return sum(digests.count for _, digests in self._digests)
+
+    def has_fragment(self, text: str) -> bool:
+        """Whether ``text`` holds a needle 4-gram, case ignored."""
+        folded = text.casefold()
+        return any(
+            folded[start : start + LEAK_MIN_FRAGMENT] in self._grams
+            for start in range(len(folded) - LEAK_MIN_FRAGMENT + 1)
+        )
+
+    def holds_needle(self, text: str) -> bool:
+        """Whether any search (fragment, decoded hex or base64, digest) hits it."""
+        return bool(
+            self.longest_fragment(text, "all")[0]
+            or self.longest_encoded(text, "all")
+            or self.longest_digests(text)
+        )
+
+    def longest_fragment(self, text: str, fragments: LeakFragments) -> tuple[int, bool]:
+        """Length of the longest needle fragment in ``text``, and whether a whole value
+        is in it. ``none`` searches no fragment (a value checked equal to a hash)."""
+        if fragments == "none":
+            return 0, False
+        folded = text.casefold()
+        longest = 0
+        for start in range(len(folded) - LEAK_MIN_FRAGMENT + 1):
+            gram = folded[start : start + LEAK_MIN_FRAGMENT]
+            if gram not in self._grams:
+                continue
+            end = start + LEAK_MIN_FRAGMENT
+            while end < len(folded) and any(
+                folded[start : end + 1] in form for form in self._forms
+            ):
+                end += 1
+            longest = max(longest, end - start)
+        whole = longest > 0 and any(value in folded for value in self._wholes)
+        return longest, whole
+
+    def longest_encoded(self, text: str, fragments: LeakFragments) -> dict[str, int]:
+        """By kind (``hex``, ``base64``), the longest needle fragment, in characters,
+        in the decoded runs of ``text``. ``none`` searches nothing (fragment search)."""
+        found: dict[str, int] = {}
+        if fragments == "none":
+            return found
+        for kind, decoded in _decoded_runs(text):
+            length, _ = self.longest_fragment(decoded, "all")
+            if length > found.get(kind, 0):
+                found[kind] = length
+        return found
+
+    def longest_digests(self, text: str) -> dict[str, int]:
+        """By kind (``sha256``, ``sha1``, ``md5``), the length of the longest digest
+        token of a needle in ``text``."""
+        hex_runs = _LEAK_HEX_RUN.findall(text)
+        b64_runs = _LEAK_BASE64_RUN.findall(text)
+        found: dict[str, int] = {}
+        for kind, digests in self._digests:
+            length = digests.longest(hex_runs, b64_runs)
+            if length:
+                found[kind] = length
+        return found
+
+
+@dataclass(frozen=True)
+class LeakHaystack:
+    """One place searched: ``where`` (table or ``verify``), ``column``, ``row``.
+
+    ``fragments`` says whether fragments are searched (``all``, or ``none`` for a
+    value checked equal to a recomputed hash, which also skips the decoded hex and
+    base64); digest tokens, 16-hex windows included, are always searched. ``repr``
+    leaves the text out.
+    """
+
+    where: str
+    column: str
+    row: str
+    text: str = field(repr=False)
+    fragments: LeakFragments = "all"
+
+
+@dataclass(frozen=True)
+class LeakHit:
+    """A needle found: where, and the kind (``value``, ``fragment``, ``hex``,
+    ``base64``, ``sha256``, ``sha1``, ``md5``) and length of the longest match (in
+    clear characters for a fragment, in encoded characters for a digest). Never the
+    matched text."""
+
+    where: str
+    column: str
+    row: str
+    kind: str
+    length: int
+
+    @property
+    def label(self) -> str:
+        return f"{self.where}.{self.column}[{self.row}] {self.kind} {self.length}"
+
+
+def leak_search(
+    needles: LeakNeedles, haystacks: Iterable[LeakHaystack]
+) -> tuple[LeakHit, ...]:
+    """Every hit of ``needles`` in ``haystacks``, at most one per haystack and kind."""
+    hits: list[LeakHit] = []
+    for stack in haystacks:
+        if type(stack.text) is not str:
+            pytest.fail("a leak haystack is not text", pytrace=False)
+        place = (stack.where, stack.column, stack.row)
+        length, whole = needles.longest_fragment(stack.text, stack.fragments)
+        if length:
+            hits.append(LeakHit(*place, "value" if whole else "fragment", length))
+        for kind, encoded in needles.longest_encoded(
+            stack.text, stack.fragments
+        ).items():
+            hits.append(LeakHit(*place, kind, encoded))
+        for kind, digest in needles.longest_digests(stack.text).items():
+            hits.append(LeakHit(*place, kind, digest))
+    return tuple(hits)
+
+
+def check_leak_catalogue(
+    relations: Sequence[tuple[str, str]],
+    columns: Mapping[str, Sequence[tuple[str, str]]],
+) -> list[str]:
+    """The tables to read, from the relations (name, kind) of the schema and the
+    columns (name, type) of each table. Deny by default: no table, a relation of an
+    unknown kind, a table without columns or a column of another type fails."""
+    tables: list[str] = []
+    for name, kind in relations:
+        if kind in LEAK_SKIPPED_KINDS:
+            continue
+        if kind not in LEAK_READ_KINDS:
+            pytest.fail(
+                f"leak search: relation {name} of kind {kind} is not searched",
+                pytrace=False,
+            )
+        tables.append(name)
+    if not tables:
+        pytest.fail("leak search: no table in the schema", pytrace=False)
+    for name in tables:
+        table_columns = columns.get(name, ())
+        if not table_columns:
+            pytest.fail(f"leak search: table {name} has no column", pytrace=False)
+        for column, column_type in table_columns:
+            if column_type not in LEAK_COLUMN_TYPES:
+                pytest.fail(
+                    f"leak search: column {name}.{column} of type {column_type}"
+                    " is not searched",
+                    pytrace=False,
+                )
+    return tables
+
+
+_LEAK_RELATIONS = (
+    "SELECT c.oid::bigint, c.relname::text, c.relkind::text"
+    " FROM pg_catalog.pg_class AS c"
+    " JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace"
+    " WHERE n.nspname = %s ORDER BY c.relname"
+)
+_LEAK_COLUMNS = (
+    "SELECT a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod)"
+    " FROM pg_catalog.pg_attribute AS a"
+    " WHERE a.attrelid = %s::bigint::pg_catalog.oid AND a.attnum > 0"
+    " AND NOT a.attisdropped ORDER BY a.attnum"
+)
+
+
+@dataclass(frozen=True)
+class LeakScan:
+    """Result of ``leak_scan_of``: the hits, and what was read, so a test can check
+    that the read was not blind. ``values`` maps (table, column) to (row, text) pairs;
+    ``repr`` leaves the values out."""
+
+    hits: tuple[LeakHit, ...]
+    columns: dict[str, tuple[str, ...]]
+    values: dict[tuple[str, str], tuple[tuple[str, str | None], ...]] = field(
+        repr=False
+    )
+
+
+def _checked_entry_hashes(
+    conn: PgConnection, columns: tuple[str, ...]
+) -> tuple[set[str], set[str], str | None]:
+    """Rows (``seq``) whose ``entry_hash`` equals the hash recomputed over the 13 other
+    fields, rows whose ``prev_hash`` is the genesis value at ``seq`` 1 or the
+    ``entry_hash`` of the row before, and the last ``entry_hash``. Only these values
+    are exempt from the fragment search; nothing is exempt if the table differs."""
+    if columns != LEAK_ENTRIES_COLUMNS:
+        return set(), set(), None
+    rows = conn.execute(_CHAIN_QUERY).fetchall()
+    hash_rows: set[str] = set()
+    link_rows: set[str] = set()
+    previous: object = None
+    last: str | None = None
+    for row in rows:
+        record = dict(zip(_CHAIN_COLUMNS, row, strict=True))
+        seq = str(record["seq"])
+        try:
+            recomputed = compute_entry_hash({n: record[n] for n in HASHED_FIELDS})
+        except CanonicalFormError:
+            # A row that cannot be hashed is not checked: it loses the exemption.
+            recomputed = None
+        if recomputed is not None and record["entry_hash"] == recomputed:
+            hash_rows.add(seq)
+        expected_prev = GENESIS_PREV_HASH if record["seq"] == 1 else previous
+        if expected_prev is not None and record["prev_hash"] == expected_prev:
+            link_rows.add(seq)
+        previous = record["entry_hash"]
+        checked = seq in hash_rows and type(record["entry_hash"]) is str
+        last = str(record["entry_hash"]) if checked else None
+    return hash_rows, link_rows, last
+
+
+def _leak_fragments_mode(
+    column: str, row: str, exempt: tuple[set[str], set[str]]
+) -> LeakFragments:
+    hash_rows, link_rows = exempt
+    if column == "entry_hash" and row in hash_rows:
+        return "none"
+    if column == "prev_hash" and row in link_rows:
+        return "none"
+    return "all"
+
+
+def check_leak_outside(relations: Iterable[tuple[str, str, str]]) -> None:
+    """Deny by default beyond the schema: a relation (schema, name, kind) that can
+    hold data, in a schema other than tracechain and the system ones, fails."""
+    for schema, name, kind in relations:
+        if kind in LEAK_DATA_KINDS and schema not in {
+            *LEAK_SYSTEM_SCHEMAS,
+            LEAK_SCHEMA,
+        }:
+            pytest.fail(
+                f"leak search: relation {schema}.{name} of kind {kind} is outside"
+                " the schema tracechain",
+                pytrace=False,
+            )
+
+
+_LEAK_ALL_RELATIONS = (
+    "SELECT n.nspname::text, c.relname::text, c.relkind::text"
+    " FROM pg_catalog.pg_class AS c"
+    " JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace"
+    " ORDER BY n.nspname, c.relname"
+)
+
+
+def leak_db_haystacks(
+    conn: PgConnection,
+) -> tuple[list[LeakHaystack], LeakScan, str | None]:
+    """Read every column of every row of every table of the schema, from the catalogue.
+
+    Returns the haystacks, a ``LeakScan`` without hits, and the last ``entry_hash``
+    checked equal to its recomputed hash (``None`` otherwise).
+    """
+    check_leak_outside(
+        (str(schema), str(name), str(kind))
+        for schema, name, kind in conn.execute(_LEAK_ALL_RELATIONS).fetchall()
+    )
+    relation_rows = conn.execute(_LEAK_RELATIONS, (LEAK_SCHEMA,)).fetchall()
+    relations = [(str(name), str(kind)) for _, name, kind in relation_rows]
+    oids = {str(name): oid for oid, name, _ in relation_rows}
+    columns: dict[str, list[tuple[str, str]]] = {}
+    for name, kind in relations:
+        if kind in LEAK_READ_KINDS:
+            rows = conn.execute(_LEAK_COLUMNS, (oids[name],)).fetchall()
+            columns[name] = [
+                (str(column), str(column_type)) for column, column_type in rows
+            ]
+    tables = check_leak_catalogue(relations, columns)
+    haystacks: list[LeakHaystack] = []
+    read_columns: dict[str, tuple[str, ...]] = {}
+    values: dict[tuple[str, str], tuple[tuple[str, str | None], ...]] = {}
+    last_hash: str | None = None
+    for table in tables:
+        names = tuple(column for column, _ in columns[table])
+        read_columns[table] = names
+        hash_rows, link_rows, last = (
+            _checked_entry_hashes(conn, names)
+            if table == LEAK_ENTRIES_TABLE
+            else (set(), set(), None)
+        )
+        if table == LEAK_ENTRIES_TABLE:
+            last_hash = last
+        order = sql.Identifier("seq") if "seq" in names else sql.SQL("ctid")
+        for column in names:
+            query = sql.SQL(
+                "SELECT {order}::text, {column}::text FROM ONLY {table}"
+                " ORDER BY {order}"
+            ).format(
+                order=order,
+                column=sql.Identifier(column),
+                table=sql.Identifier(LEAK_SCHEMA, table),
+            )
+            read = tuple(
+                (str(row), None if text is None else str(text))
+                for row, text in conn.execute(query).fetchall()
+            )
+            values[(table, column)] = read
+            for row, text in read:
+                if text is None:
+                    continue
+                haystacks.append(
+                    LeakHaystack(
+                        where=f"{LEAK_SCHEMA}.{table}",
+                        column=column,
+                        row=row,
+                        text=text,
+                        fragments=_leak_fragments_mode(
+                            column, row, (hash_rows, link_rows)
+                        ),
+                    )
+                )
+    scan = LeakScan(hits=(), columns=read_columns, values=values)
+    return haystacks, scan, last_hash
+
+
+class _LeakPairs(list[tuple[str, object]]):
+    """The members of a JSON object in their order, duplicates kept."""
+
+
+def leak_verify_haystacks(
+    completed: subprocess.CompletedProcess[str], last_entry_hash: str | None
+) -> list[LeakHaystack]:
+    """The stdout and stderr of a run of verify, line by line.
+
+    A line holding a JSON object is split into its keys and values (duplicates kept,
+    escapes decoded); any other line is searched whole. ``last_entry_hash`` is exempt
+    from the fragment search only when it equals ``last_entry_hash``, the stored hash
+    checked equal to its recomputed value.
+    """
+    haystacks: list[LeakHaystack] = []
+    for stream, text in (("stdout", completed.stdout), ("stderr", completed.stderr)):
+        if type(text) is not str:
+            pytest.fail("the output of verify is not text", pytrace=False)
+        for number, line in enumerate(text.splitlines(), start=1):
+            row = str(number)
+            pairs: object = None
+            try:
+                pairs = json.loads(line, object_pairs_hook=_LeakPairs)
+            except ValueError:
+                pairs = None
+            if type(pairs) is not _LeakPairs:
+                haystacks.append(LeakHaystack("verify", stream, row, line))
+                continue
+            for key, value in pairs:
+                haystacks.append(LeakHaystack("verify", f"{stream}:key", row, key))
+                if value is None:
+                    continue
+                item = (
+                    value
+                    if type(value) is str
+                    else json.dumps(value, ensure_ascii=False)
+                )
+                exempt = (
+                    key == "last_entry_hash"
+                    and last_entry_hash is not None
+                    and value == last_entry_hash
+                )
+                haystacks.append(
+                    LeakHaystack(
+                        "verify",
+                        f"{stream}:{key}",
+                        row,
+                        item,
+                        fragments="none" if exempt else "all",
+                    )
+                )
+    return haystacks
+
+
+def leak_scan_of(
+    conn: PgConnection,
+    needles: LeakNeedles,
+    completed: subprocess.CompletedProcess[str],
+) -> LeakScan:
+    """Search ``needles`` in the whole schema ``tracechain`` read by ``conn`` (a
+    superuser) and in the output of verify ``completed``. The one search of TC-34 and
+    of its negative controls."""
+    haystacks, read, last_hash = leak_db_haystacks(conn)
+    haystacks.extend(leak_verify_haystacks(completed, last_hash))
+    return LeakScan(
+        hits=leak_search(needles, haystacks), columns=read.columns, values=read.values
+    )
+
+
+@dataclass(frozen=True)
+class LeakParts:
+    """The parts of the leak search, for its unit tests (no database)."""
+
+    haystack: type[LeakHaystack]
+    search: Callable[[LeakNeedles, Iterable[LeakHaystack]], tuple[LeakHit, ...]]
+    check_catalogue: Callable[
+        [Sequence[tuple[str, str]], Mapping[str, Sequence[tuple[str, str]]]],
+        list[str],
+    ]
+    verify_haystacks: Callable[
+        [subprocess.CompletedProcess[str], str | None], list[LeakHaystack]
+    ]
+    check_outside: Callable[[Iterable[tuple[str, str, str]]], None]
+
+
+@functools.lru_cache(maxsize=8)
+def _cached_needles(
+    values: tuple[tuple[str, str], ...], vocabulary: tuple[str, ...]
+) -> LeakNeedles:
+    return LeakNeedles(dict(values), vocabulary)
+
+
+def leak_needles_of(
+    values: Mapping[str, str], vocabulary: Iterable[str]
+) -> LeakNeedles:
+    """``LeakNeedles(values, vocabulary)``, built once per run for the same input (a
+    failed precondition is not cached, so it fails every time)."""
+    return _cached_needles(tuple(values.items()), tuple(vocabulary))
+
+
+@pytest.fixture
+def leak_needles() -> Callable[[Mapping[str, str], Iterable[str]], LeakNeedles]:
+    """``leak_needles_of(values, vocabulary)``: the needles of a prompt."""
+    return leak_needles_of
+
+
+@pytest.fixture
+def leak_scan() -> Callable[
+    [PgConnection, LeakNeedles, subprocess.CompletedProcess[str]], LeakScan
+]:
+    """``leak_scan_of(conn, needles, completed)``: the search of TC-34."""
+    return leak_scan_of
+
+
+@pytest.fixture
+def leak_parts() -> LeakParts:
+    """The parts of the leak search, for ``test_leak_search.py``."""
+    return LeakParts(
+        haystack=LeakHaystack,
+        search=leak_search,
+        check_catalogue=check_leak_catalogue,
+        verify_haystacks=leak_verify_haystacks,
+        check_outside=check_leak_outside,
+    )
