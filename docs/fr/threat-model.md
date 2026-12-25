@@ -25,7 +25,7 @@ Le `entry_hash` affiché par `verify` permet à un utilisateur de noter à la ma
 | --- | --- |
 | Intégrité des entrées stockées : aucune entrée modifiée, retirée ou insérée avant la dernière sans que cela soit détecté, sauf si chaque hash suivant est recalculé (B9) | Chaîne de hashs (B2), déclencheurs d'ajout seul et rôles (B6), `verify` (B7) |
 | Ordre et continuité de la chaîne : aucun trou, aucune bifurcation en cas d'écritures concurrentes | Verrou consultatif à chaque ajout, clé primaire sur `seq`, `entry_hash` unique (B5, B6 ; TC-08, TC-28, TC-29, TC-31) |
-| Absence de contenu et de valeurs personnelles dans le journal | Format 1 : listes fermées, liste d'autorisation pour `attrs`, texte limité à des identifiants, forme de `actor` (B1, B3, B4, D73, D87 ; TC-03 à TC-06, TC-26) |
+| Absence de contenu et de valeurs personnelles dans le journal | Format 1 : listes fermées, liste d'autorisation pour `attrs`, texte limité à des identifiants, forme de `actor` (B1, B3, B4, D73, D87 ; TC-03 à TC-06, TC-26). De bout en bout : après qu'un agent fictif a tenu un prompt contenant un nom, un email et un IBAN, aucune colonne stockée ni aucune sortie de `verify` ne contient ce prompt, un fragment de plus de 3 caractères ou leur SHA-256 (D111, TC-34) |
 | Secrets : chaînes de connexion et mots de passe | Jamais dans une erreur, une ligne de journal technique ou une sortie (règle 7) ; `TRACECHAIN_DSN` lue dans l'environnement uniquement (D106) |
 
 Ce que la V1 ne protège pas : la confidentialité du journal (tout rôle qui peut le lire voit les actions, les horodatages et les pseudonymes `actor`), sa disponibilité, et la complétude de ce qui est enregistré.
@@ -101,7 +101,7 @@ L'exemple (`examples/`) transmet les réglages TLS de la connexion du superutili
 #### A5. Un appelant qui met des données personnelles dans une entrée
 
 - Le format 1 refuse le texte libre : la liste d'autorisation de `attrs`, les valeurs limitées à des identifiants, les listes fermées d'actions et de statuts, la forme `type:identifier` de `actor` (TC-04 à TC-06, TC-26). Rien n'est filtré en silence : un champ invalide est refusé.
-- La bibliothèque ne peut pas savoir qu'un identifiant est une donnée personnelle (B4) : un appelant peut toujours écrire dans `actor` ou `attrs` un identifiant qui ressemble à un nom. La protection repose sur la liste d'autorisation, les formes imposées et la présente documentation.
+- La bibliothèque ne peut pas savoir qu'un identifiant est une donnée personnelle (B4) : un appelant peut toujours écrire dans `actor` ou `attrs` un identifiant qui ressemble à un nom, ou un IBAN compact dans `error_code` (`actor` et `error_code` acceptent les majuscules) ; TC-34 écrit exprès de telles valeurs pour montrer que sa recherche les trouve. La protection repose sur la liste d'autorisation, les formes imposées et la présente documentation.
 - Un pseudonyme `actor` comme `user:U-0042` reste une donnée personnelle pour l'organisation qui peut réidentifier la personne (voir [conformité](compliance.md)).
 - La sortie de `verify` n'affiche que des entiers, des hashs et des descriptions fixes, jamais la valeur d'un champ, et échappe les noms du catalogue en ASCII imprimable (s04 R12).
 

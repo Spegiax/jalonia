@@ -23,7 +23,7 @@ The `entry_hash` printed by `verify` lets a user note a reference point outside 
 | --- | --- |
 | Integrity of the stored entries: no entry changed, removed or inserted before the last one without detection, unless every later hash is recomputed (B9) | Hash chain (B2), append-only triggers and roles (B6), `verify` (B7) |
 | Order and continuity of the chain: no gap, no fork under concurrent writers | Advisory lock in each append, primary key on `seq`, unique `entry_hash` (B5, B6; TC-08, TC-28, TC-29, TC-31) |
-| Absence of content and of personal values in the log | Format 1: closed lists, `attrs` allow-list, identifier-only text, `actor` form (B1, B3, B4, D73, D87; TC-03 to TC-06, TC-26) |
+| Absence of content and of personal values in the log | Format 1: closed lists, `attrs` allow-list, identifier-only text, `actor` form (B1, B3, B4, D73, D87; TC-03 to TC-06, TC-26). End to end: after a fictional agent held a prompt with a name, an email and an IBAN, no stored column and no output of `verify` holds that prompt, a fragment of more than 3 characters, or their SHA-256 (D111, TC-34) |
 | Secrets: connection strings and passwords | Never in an error, a log line or an output (rule 7); `TRACECHAIN_DSN` read from the environment only (D106) |
 
 What V1 does not protect: the confidentiality of the log (any role that can read it sees actions, timestamps and `actor` pseudonyms), its availability, and the completeness of what is recorded.
@@ -99,7 +99,7 @@ The example (`examples/`) passes the TLS settings of the superuser connection (`
 #### A5. A caller that puts personal data in an entry
 
 - Format 1 refuses free text: the `attrs` allow-list, identifier-only values, closed lists of actions and statuses, the `type:identifier` form of `actor` (TC-04 to TC-06, TC-26). Nothing is filtered silently: an invalid field is refused.
-- The library cannot tell that an identifier is personal data (B4): a caller can still write a name-like identifier in `actor` or `attrs`. Protection relies on the allow-list, the imposed forms and this documentation.
+- The library cannot tell that an identifier is personal data (B4): a caller can still write a name-like identifier in `actor` or `attrs`, or a compact IBAN in `error_code` (`actor` and `error_code` accept uppercase); TC-34 writes such values on purpose to show that its search finds them. Protection relies on the allow-list, the imposed forms and this documentation.
 - An `actor` pseudonym such as `user:U-0042` stays personal data for the organisation that can re-identify it (see [compliance](compliance.md)).
 - The output of `verify` prints integers, hashes and fixed descriptions only, never a field value, and escapes catalogue names to printable ASCII (s04 R12).
 
