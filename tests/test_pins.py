@@ -134,6 +134,19 @@ _DATABASE_JOB_KEYS = [
     "services",
     "steps",
 ]
+# The steps after checkout, setup-uv and the sync: one pytest run, no if, no other key,
+# exact marker and env. The DSN uses the POSTGRES_PASSWORD of the job's own service.
+_DATABASE_RUNS = {
+    "tests-linux": 'uv run pytest -m "not slow"',
+    "slow-linux": "uv run pytest -m slow",
+}
+_DSN_LINE = re.compile(
+    r"^TRACECHAIN_TEST_DSN: postgresql://postgres:(\S+)@127\.0\.0\.1:5432/tracechain_test$"
+)
+_MAJOR_LINE = "TRACECHAIN_TEST_PG_MAJOR: ${{ matrix.pg }}"
+_RESTART_LINE = (
+    "TRACECHAIN_TEST_PG_RESTART: docker restart ${{ job.services.postgres.id }}"
+)
 _COMPOSE_REFUSED = "compose must hold one PostgreSQL image pinned by tag and digest"
 
 
@@ -198,6 +211,41 @@ def _matrix_images(body: list[str]) -> list[tuple[str, str]] | None:
     return entries
 
 
+def _database_step_problems(name: str, body: list[str]) -> list[str]:
+    """After the sync, the job runs exactly its pytest step, unconditionally.
+
+    Its keys are ``run`` and ``env`` only, so no ``if`` (``matrix.pg == 18``), no
+    ``continue-on-error`` and no other marker or ``-k`` can drop a version or a test.
+    """
+    if name not in _DATABASE_RUNS:
+        return [f"{name}: not a database job of the CI ({sorted(_DATABASE_RUNS)})"]
+    steps = _job_steps(body)
+    passwords = [
+        line.strip().removeprefix("POSTGRES_PASSWORD: ")
+        for line in body
+        if line.strip().startswith("POSTGRES_PASSWORD: ")
+    ]
+    if steps is None or len(passwords) != 1:
+        return [f"{name}: the database steps are not understood"]
+    refused = [f"{name}: the steps after the sync are not exactly its pytest run"]
+    if len(steps) != 4:
+        return refused
+    env = [_MAJOR_LINE] + ([_RESTART_LINE] if name == "slow-linux" else [])
+    step = steps[3]
+    step_env = step.get("env", [])
+    dsn = _DSN_LINE.match(step_env[1]) if len(step_env) > 1 else None
+    if (
+        set(step) != {"run", "env"}
+        or step["run"] != [_DATABASE_RUNS[name]]
+        or step_env[0] != ""
+        or not dsn
+        or dsn.group(1) != passwords[0]
+        or step_env[2:] != env
+    ):
+        return refused
+    return []
+
+
 def _job_image_problems(
     name: str, body: list[str], reference: str
 ) -> tuple[list[tuple[str, str]], list[str]]:
@@ -224,6 +272,7 @@ def _job_image_problems(
             problems.append(f"{name}: pg {pg} is not pinned by tag and digest: {image}")
     if dict(entries).get("18") != reference:
         problems.append(f"{name}: the pg 18 image is not the compose image")
+    problems += _database_step_problems(name, body)
     level = _indent(body[0])
     images = [line for line in body if _IMAGE_KEY.search(line)]
     service = [i for i, line in enumerate(body) if line.strip() == _SERVICE_IMAGE]
@@ -274,6 +323,13 @@ def image_problems(compose: str, workflow: str) -> list[str]:
         problems.append("an image key outside a job")
     if not matrices:
         problems.append("the workflow holds no PostgreSQL image")
+    holding = {
+        name
+        for name, body in jobs.items()
+        if any(_IMAGE_KEY.search(line) for line in body)
+    }
+    if missing := sorted(set(_DATABASE_RUNS) - holding):
+        problems.append(f"database jobs without their PostgreSQL matrix: {missing}")
     if any(matrix != matrices[0] for matrix in matrices):
         problems.append("the jobs do not list the same PostgreSQL images")
     return problems
@@ -1736,3 +1792,119 @@ def test_a_diverging_or_undigested_image_is_reported(
         real_ci if workflow is None else workflow,
     )
     assert any(expected in problem for problem in problems), problems
+
+
+_PYTEST_FAST = '      - run: uv run pytest -m "not slow"\n'
+_PYTEST_SLOW = "      - run: uv run pytest -m slow\n"
+_NOT_STEPS = "the steps after the sync are not exactly its pytest run"
+
+
+@pytest.mark.parametrize(
+    ("workflow", "expected"),
+    [
+        (
+            _broken(
+                _PYTEST_FAST, _PYTEST_FAST + "        if: ${{ matrix.pg == 18 }}\n"
+            ),
+            _NOT_STEPS,
+        ),
+        (
+            _broken(
+                _PYTEST_SLOW, _PYTEST_SLOW + "        if: ${{ matrix.pg != 16 }}\n"
+            ),
+            _NOT_STEPS,
+        ),
+        (
+            _broken(_PYTEST_FAST, _PYTEST_FAST + "        continue-on-error: true\n"),
+            _NOT_STEPS,
+        ),
+        (
+            _broken(_PYTEST_SLOW, _PYTEST_SLOW + "        timeout-minutes: 1\n"),
+            _NOT_STEPS,
+        ),
+        (
+            _broken(
+                _PYTEST_FAST, '      - run: uv run pytest -m "not slow and not db"\n'
+            ),
+            _NOT_STEPS,
+        ),
+        (
+            _broken(_PYTEST_SLOW, '      - run: uv run pytest -m "slow and not db"\n'),
+            _NOT_STEPS,
+        ),
+        (
+            _broken(
+                _PYTEST_FAST,
+                '      - run: uv run pytest -m "not slow" -k "not schema"\n',
+            ),
+            _NOT_STEPS,
+        ),
+        (_broken(_PYTEST_SLOW, "      - run: uv run pytest -m slow -x\n"), _NOT_STEPS),
+        (
+            _broken(
+                _PYTEST_FAST,
+                '      - run: uv run pytest -m "not slow"\n      - run: true\n',
+            ),
+            _NOT_STEPS,
+        ),
+        (_broken("          " + _MAJOR_LINE + "\n", "", 2), _NOT_STEPS),
+        (
+            _broken(
+                "          " + _MAJOR_LINE + "\n",
+                "          TRACECHAIN_TEST_PG_MAJOR: 18\n",
+            ),
+            _NOT_STEPS,
+        ),
+        (_broken("          " + _RESTART_LINE + "\n", ""), _NOT_STEPS),
+        (
+            _broken(
+                "@127.0.0.1:5432/tracechain_test", "@127.0.0.1:5433/tracechain_test"
+            ),
+            _NOT_STEPS,
+        ),
+        (
+            _broken("postgresql://postgres:", "postgresql://postgres:other-", 2),
+            _NOT_STEPS,
+        ),
+        (
+            _broken(
+                "          " + _MAJOR_LINE + "\n",
+                "          " + _MAJOR_LINE + "\n          PYTEST_ADDOPTS: -k nothing\n",
+            ),
+            _NOT_STEPS,
+        ),
+        (
+            _broken(
+                _PYTEST_FAST,
+                '      - run: uv run pytest -m "not slow"\n        shell: bash\n',
+            ),
+            _NOT_STEPS,
+        ),
+        (_broken("  tests-linux:\n", "  db-tests:\n"), "not a database job of the CI"),
+    ],
+)
+def test_a_database_job_that_skips_or_narrows_its_tests_is_reported(
+    workflow: str, expected: str
+) -> None:
+    problems = image_problems(COMPOSE.read_text(encoding="utf-8"), workflow)
+    assert any(expected in problem for problem in problems), problems
+
+
+_FAST_STEP = re.search(
+    r'^      - run: uv run pytest -m "not slow"\n(?:        .*\n)+',
+    CI.read_text(encoding="utf-8"),
+    re.MULTILINE,
+)
+assert _FAST_STEP is not None
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        _broken(_FAST_STEP.group(0), ""),
+        _broken(_FAST_STEP.group(0), "      - run: uv run ruff check .\n"),
+    ],
+)
+def test_a_removed_pytest_step_is_reported(workflow: str) -> None:
+    problems = image_problems(COMPOSE.read_text(encoding="utf-8"), workflow)
+    assert any(_NOT_STEPS in problem for problem in problems), problems

@@ -721,11 +721,12 @@ def test_replay_restores_privileges_and_triggers(
     pg_tracechain: TracechainDsns,
     pg_writer: PgConnection,
     tampering: str,
+    pg_server_version: int,
 ) -> None:
-    if tampering in NEEDS_MAINTAIN and not has_maintain(pg_admin):
+    if tampering in NEEDS_MAINTAIN and pg_server_version < MAINTAIN_VERSION_NUM:
         pytest.skip(
             f"{tampering}: MAINTAIN exists from PostgreSQL 17 on,"
-            f" server_version_num {server_version_num(pg_admin)}"
+            f" server_version_num {pg_server_version}"
         )
     insert_entry(pg_writer)
     reference = catalogue(pg_admin)

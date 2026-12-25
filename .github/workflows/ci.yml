@@ -107,6 +107,8 @@ jobs:
         env:
           # Built from the throwaway password of the service above (S01-Q5).
           TRACECHAIN_TEST_DSN: postgresql://postgres:ci-throwaway-password@127.0.0.1:5432/tracechain_test
+          # Read by a db test: the server under test is the version of this matrix entry.
+          TRACECHAIN_TEST_PG_MAJOR: ${{ matrix.pg }}
 
   macos:
     # One job, so it needs one macOS runner (Victor, 2026-12-24). Each check is its own
@@ -172,6 +174,8 @@ jobs:
         env:
           # Built from the throwaway password of the service above (S01-Q5).
           TRACECHAIN_TEST_DSN: postgresql://postgres:ci-throwaway-password@127.0.0.1:5432/tracechain_test
+          # Read by a db test: the server under test is the version of this matrix entry.
+          TRACECHAIN_TEST_PG_MAJOR: ${{ matrix.pg }}
           # TC-29 restarts the service container between two appends.
           TRACECHAIN_TEST_PG_RESTART: docker restart ${{ job.services.postgres.id }}
 
