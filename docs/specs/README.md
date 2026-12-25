@@ -10,7 +10,7 @@ Updated by the orchestration at every PR. The code-reviewer checks that this fil
 | tracechain/s03-storage-and-append | Done | `tracechain/s03-storage-and-append/plan.md` | Yes | #7 |
 | tracechain/s04-verify | Done | `tracechain/s04-verify/plan.md` | Yes | #8 |
 | tracechain/s05-example-and-docs | Done | `tracechain/s05-example-and-docs/plan.md` | Yes | #9 |
-| tracechain/s06-no-content | In progress | `tracechain/s06-no-content/plan.md` | Yes | - |
+| tracechain/s06-no-content | In review | `tracechain/s06-no-content/plan.md` | Yes | (this PR) |
 | ci/docs-only-skip (no spec) | Done | `ci/docs-only-skip/plan.md` | No | #6 |
 | ci/postgres-versions (no spec) | Done | `ci/postgres-versions/plan.md` | Yes | #10 |
 
