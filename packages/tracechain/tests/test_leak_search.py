@@ -32,6 +32,10 @@ PRECONDITION = (
     "leak search precondition: a needle 4-gram occurs in the fixed vocabulary,"
     " change the prompt"
 )
+ENCODED_PRECONDITION = (
+    "leak search precondition: a vocabulary word decodes (hex or base64) to a needle"
+    " fragment, change the prompt"
+)
 
 
 class Needles(Protocol):
@@ -533,14 +537,23 @@ def _clear_cases() -> dict[str, tuple[str, str, int]]:
     # No substring of the prompt has "+" or "/" in its base64, so the URL-safe form
     # equals the standard one here; the translation is covered by the digest tests.
     urlsafe = base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+    # Three bytes that encode to URL-safe characters only ("-__-"), then the value.
+    special = base64.urlsafe_b64encode(b"\xfb\xff\xfe" + data).decode("ascii")
+    if not set(special) & set("-_"):
+        pytest.fail("the URL-safe case holds no - or _", pytrace=False)
     return {
         "hex-lower": (data.hex(), "hex", len(CLEAR)),
         "hex-upper": (data.hex().upper(), "hex", len(CLEAR)),
         "hex-odd-offset": ("a" + data.hex(), "hex", len(CLEAR)),
         "base64-padded": (standard, "base64", len(CLEAR)),
         "base64-unpadded": (standard.rstrip("="), "base64", len(CLEAR)),
-        "base64-misaligned": ("Q" + standard, "base64", len(CLEAR)),
+        # A prefix of 0 to 3 characters: each of the four alignments is needed.
+        **{
+            f"base64-misaligned-{size}": ("Q" * size + standard, "base64", len(CLEAR))
+            for size in range(4)
+        },
         "base64-urlsafe": ("user:" + urlsafe, "base64", len(CLEAR)),
+        "base64-urlsafe-special": (special, "base64", len(CLEAR)),
         "base64-accented": (
             base64.b64encode(accented).decode("ascii"),
             "base64",
@@ -588,7 +601,7 @@ def test_precondition_fails_on_an_encoded_needle_in_the_vocabulary(
     try:
         leak_needles({"name": NAME}, (*VOCABULARY, word))
     except pytest.fail.Exception as error:
-        if str(error) != PRECONDITION:
+        if str(error) != ENCODED_PRECONDITION:
             pytest.fail("the precondition failed with another message", pytrace=False)
     else:
         pytest.fail("the precondition accepted an encoded needle", pytrace=False)

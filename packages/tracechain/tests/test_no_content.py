@@ -64,6 +64,7 @@ HEX_LETTERS = "face"
 EMAIL_SHA256 = hashlib.sha256(EMAIL.encode("utf-8")).hexdigest()
 EMAIL_SHA1 = hashlib.sha1(EMAIL.encode("utf-8"), usedforsecurity=False).hexdigest()
 EMAIL_MD5 = hashlib.md5(EMAIL.encode("utf-8"), usedforsecurity=False).hexdigest()
+# URL-safe base64 of the name; for this name it equals the standard form (no + or /).
 NAME_BASE64URL = base64.urlsafe_b64encode(NAME.encode("utf-8")).decode().rstrip("=")
 NAME_HEX = NAME.encode("utf-8").hex()
 
@@ -615,6 +616,11 @@ def test_tc34_search_exempts_only_verified_hashes(
     leak_scan: LeakScan,
     tamper: Tamper,
 ) -> None:
+    # Once a hash of seq 5 is changed, the entry_hash of seq 5 is no longer verified
+    # (in the prev-hash case) and its random 64 hex are searched in full: a chance hit
+    # comes in about 2 % of runs (digit 4-grams of the IBAN; the decoded hex and
+    # base64 are much rarer). Hence hits on seq 5 and in the verify output are
+    # tolerated; a future test that alters another row must account for it.
     needles = prompt_needles(leak_needles)
     run_agent_and_verify(writer_journal, needles, run_verify, pg_tracechain.reader)
     query, column = TAMPERS[tamper_id]

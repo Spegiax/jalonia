@@ -850,10 +850,9 @@ def _decoded_runs(text: str) -> list[tuple[str, str]]:
                 chunk += "=" * (4 - rest)
             if len(chunk) < 2 * LEAK_MIN_FRAGMENT:
                 continue
-            try:
-                data = base64.b64decode(chunk)
-            except ValueError:
-                continue
+            # The chunk holds only base64 characters and its length is a multiple of
+            # 4, so decoding cannot fail; if it ever did, the error would propagate.
+            data = base64.b64decode(chunk)
             decoded.append(("base64", data.decode("utf-8", errors="replace")))
     return decoded
 
@@ -904,14 +903,18 @@ class LeakNeedles:
         )
         originals = [*LEAK_BASE_VOCABULARY, *vocabulary]
         words = [word.casefold() for word in originals]
-        # Also the encoded needles: a vocabulary word that decodes (hex or base64, as
-        # written: base64 is case-sensitive) to a needle fragment would be a false hit.
-        if any(gram in word for gram in grams for word in words) or any(
-            self.longest_encoded(word, "all") for word in originals
-        ):
+        if any(gram in word for gram in grams for word in words):
             pytest.fail(
                 "leak search precondition: a needle 4-gram occurs in the fixed"
                 " vocabulary, change the prompt",
+                pytrace=False,
+            )
+        # Also the encoded needles: a vocabulary word that decodes (hex or base64, as
+        # written: base64 is case-sensitive) to a needle fragment would be a false hit.
+        if any(self.longest_encoded(word, "all") for word in originals):
+            pytest.fail(
+                "leak search precondition: a vocabulary word decodes (hex or base64)"
+                " to a needle fragment, change the prompt",
                 pytrace=False,
             )
         hashed: set[bytes] = set()
