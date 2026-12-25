@@ -19,6 +19,7 @@ One line per point: what was chosen, why, how to undo.
 | R13 | ST3 and ST4 committed together (4fcee69), and before ST1 (899d4c2): the README described `examples/` one commit before they existed | Written in parallel by two agents; no history rewrite (no force push) | - |
 | R14 | A second PostgreSQL container (`jalonia-s05-pg`, 127.0.0.1:5433) used for the local runs of this branch | Another session ran its slow tests on the same cluster at the same time, and TC-21 failed once on its 100,000 entries; roles are cluster-wide, so a second database is not enough | `docker rm -f jalonia-s05-pg` |
 | R15 | After D109, the scripts' own lines (`seq=...`, `tampered ...`, `ERROR <step>: <reason>`) stay text; only the lines of `verify` are JSON, passed through unchanged | Human-facing demo lines; nothing reads them; the test checks the JSON objects of `verify` exactly | Print the scripts' lines as JSON objects too |
+| R16 | After #8 was squash-merged, `origin/develop` merged into this branch (no rebase, no force push), s04 marked Done (#8) in `docs/specs/README.md`, PR retargeted to `develop` | The branch held the s04 commits; a merge keeps the pushed history | - |
 
 ## To review with Victor
 
